@@ -160,6 +160,49 @@ def _after_ok(after) -> bool:
     return isinstance(after, list) and all(isinstance(a, str) for a in after)
 
 
+def _check_graph(nodes: dict, add) -> None:
+    """Cycle, depth and may-be-skipped checks over the nodes that are objects."""
+    data, order = {}, {}
+    for nid, n in nodes.items():
+        if isinstance(n, dict):
+            d, a = edges(n) if _after_ok(n.get("after", [])) else (edges({**n, "after": []})[0], set())
+            data[nid] = d & nodes.keys()
+            order[nid] = (d | a) & nodes.keys()
+    indeg = {k: len(v) for k, v in order.items()}
+    ready = [k for k, c in indeg.items() if c == 0]
+    topo = []
+    while ready:
+        k = ready.pop()
+        topo.append(k)
+        for j, ps in order.items():
+            if k in ps:
+                indeg[j] -= 1
+                if indeg[j] == 0:
+                    ready.append(j)
+    if len(topo) < len(order):
+        cyc = sorted(set(order) - set(topo))
+        for k in cyc:
+            add("error", k, "edges", f"cycle among: {', '.join(cyc)}")
+        return
+    depth = {}
+    for k in topo:
+        depth[k] = 1 + max((depth[p] for p in order[k]), default=0)
+    if depth and max(depth.values()) > MAX_DEPTH:
+        deepest = max(depth, key=depth.get)
+        add("error", deepest, "edges", f"chain longer than {MAX_DEPTH} nodes")
+
+    skip = {}
+    for k in topo:
+        skip[k] = bool(nodes[k].get("when")) or (bool(data[k]) and all(skip[p] for p in data[k]))
+    for k in topo:
+        n = nodes[k]
+        for f in FIELDS:
+            for r in refs(n.get(f)):
+                p = parse_ref(r)
+                if p and not p[2] and p[0] in skip and skip[p[0]]:
+                    add("warning", k, f, f"{r!r} refers to a node that may be skipped")
+
+
 def validate(defn: dict) -> list[dict]:
     issues: list[dict] = []
 
@@ -236,44 +279,5 @@ def validate(defn: dict) -> list[dict]:
         if not _after_ok(after) or any(a not in nodes for a in after):
             add("error", nid, "after", "after must list existing node ids")
 
-    # graph over existing nodes
-    data, order = {}, {}
-    for nid, n in nodes.items():
-        if isinstance(n, dict):
-            d, a = edges(n) if _after_ok(n.get("after", [])) else (edges({**n, "after": []})[0], set())
-            data[nid] = d & nodes.keys()
-            order[nid] = (d | a) & nodes.keys()
-    indeg = {k: len(v) for k, v in order.items()}
-    ready = [k for k, c in indeg.items() if c == 0]
-    topo = []
-    while ready:
-        k = ready.pop()
-        topo.append(k)
-        for j, ps in order.items():
-            if k in ps:
-                indeg[j] -= 1
-                if indeg[j] == 0:
-                    ready.append(j)
-    if len(topo) < len(order):
-        cyc = sorted(set(order) - set(topo))
-        for k in cyc:
-            add("error", k, "edges", f"cycle among: {', '.join(cyc)}")
-        return issues
-    depth = {}
-    for k in topo:
-        depth[k] = 1 + max((depth[p] for p in order[k]), default=0)
-    if depth and max(depth.values()) > MAX_DEPTH:
-        deepest = max(depth, key=depth.get)
-        add("error", deepest, "edges", f"chain longer than {MAX_DEPTH} nodes")
-
-    skip = {}
-    for k in topo:
-        skip[k] = bool(nodes[k].get("when")) or (bool(data[k]) and all(skip[p] for p in data[k]))
-    for k in topo:
-        n = nodes[k]
-        for f in FIELDS:
-            for r in refs(n.get(f)):
-                p = parse_ref(r)
-                if p and not p[2] and p[0] in skip and skip[p[0]]:
-                    add("warning", k, f, f"{r!r} refers to a node that may be skipped")
+    _check_graph(nodes, add)
     return issues

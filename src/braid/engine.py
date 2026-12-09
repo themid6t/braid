@@ -82,70 +82,68 @@ def _write(run_dir: Path, rec: dict, sizes: dict) -> None:
     (run_dir / "run.json").write_text(json.dumps({**rec, "steps": steps}, indent=2))
 
 
-def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=1.0):
-    errors = [i for i in validate(defn) if i["level"] == "error"]
-    if errors:
-        raise ValueError("; ".join(map(format_issue, errors)))
-    nodes = defn["nodes"]
-    run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
-    run_dir = Path(runs_dir) / run_id
-    run_dir.mkdir(parents=True)
-    rec = {
-        "run_id": run_id,
-        "digest": digest(defn),
-        "inputs": inputs,
-        "state": "running",
-        "started": _now(),
-        "finished": None,
-        "steps": {
-            nid: {"kind": n["kind"], "state": "pending", "attempts": 0, "started": None,
-                  "finished": None, "error": None, "message": None, "output": None}
-            for nid, n in nodes.items()
-        },
-    }
-    steps = rec["steps"]
-    parents = {nid: edges(n) for nid, n in nodes.items()}
-    outputs: dict = {}  # done step id -> output
-    ready_at: dict = {}  # step id -> monotonic time it may start
-    active: dict = {}  # future -> step id
-    deadlines: dict = {}  # tool step id -> monotonic time its attempt times out
-    started = 0  # attempts so far, run-wide
-    sizes: dict = {}  # done step id -> serialised output bytes
-    written = None
+class _Run:
+    """State and scheduling for one run; written to run.json as it goes."""
 
-    def set_state(nid, state):
-        steps[nid]["state"] = state
+    def __init__(self, defn, inputs, run_dir, run_id, client, agent_fake, backoff_scale):
+        self.nodes = defn["nodes"]
+        self.inputs, self.run_dir = inputs, run_dir
+        self.client, self.agent_fake, self.backoff_scale = client, agent_fake, backoff_scale
+        self.rec = {
+            "run_id": run_id,
+            "digest": digest(defn),
+            "inputs": inputs,
+            "state": "running",
+            "started": _now(),
+            "finished": None,
+            "steps": {
+                nid: {"kind": n["kind"], "state": "pending", "attempts": 0, "started": None,
+                      "finished": None, "error": None, "message": None, "output": None}
+                for nid, n in self.nodes.items()
+            },
+        }
+        self.steps = self.rec["steps"]
+        self.parents = {nid: edges(n) for nid, n in self.nodes.items()}
+        self.outputs: dict = {}  # done step id -> output
+        self.ready_at: dict = {}  # step id -> monotonic time it may start
+        self.active: dict = {}  # future -> step id
+        self.deadlines: dict = {}  # tool step id -> monotonic time its attempt times out
+        self.started = 0  # attempts so far, run-wide
+        self.sizes: dict = {}  # done step id -> serialised output bytes
+        self.written = None
+
+    def set_state(self, nid, state):
+        self.steps[nid]["state"] = state
         if state in TERMINAL:
-            steps[nid]["finished"] = _now()
+            self.steps[nid]["finished"] = _now()
 
-    def flush():
-        nonlocal written
-        sig = json.dumps([(s["state"], s["attempts"]) for s in steps.values()])
-        if sig != written:
-            written = sig
-            _write(run_dir, rec, sizes)
+    def flush(self):
+        sig = json.dumps([(s["state"], s["attempts"]) for s in self.steps.values()])
+        if sig != self.written:
+            self.written = sig
+            _write(self.run_dir, self.rec, self.sizes)
 
-    def settle():
+    def settle(self):
         changed = True
         while changed:
             changed = False
-            for nid, s in steps.items():
+            for nid, s in self.steps.items():
                 if s["state"] != "pending":
                     continue
-                data, after = parents[nid]
-                if any(steps[p]["state"] not in SETTLED for p in data | after):
+                data, after = self.parents[nid]
+                if any(self.steps[p]["state"] not in SETTLED for p in data | after):
                     continue
-                when = nodes[nid].get("when")
-                all_skipped = bool(data) and all(steps[p]["state"] == "skipped" for p in data)
-                if all_skipped or (when is not None and not eval_when(when, inputs, outputs)):
-                    set_state(nid, "skipped")
+                when = self.nodes[nid].get("when")
+                all_skipped = bool(data) and all(self.steps[p]["state"] == "skipped" for p in data)
+                if all_skipped or (when is not None and not eval_when(when, self.inputs, self.outputs)):
+                    self.set_state(nid, "skipped")
                 else:
-                    set_state(nid, "ready")
-                    ready_at[nid] = time.monotonic()
+                    self.set_state(nid, "ready")
+                    self.ready_at[nid] = time.monotonic()
                 changed = True
 
-    def finish(nid, fut):
-        s, node = steps[nid], nodes[nid]
+    def finish(self, nid, fut):
+        s, node = self.steps[nid], self.nodes[nid]
         try:
             out = fut.result()
             size = len(json.dumps(out).encode())
@@ -156,92 +154,114 @@ def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=
             s["error"], s["message"] = err, str(e)[:500]
             n = s["attempts"]
             if err in FINAL:
-                set_state(nid, "failed")
+                self.set_state(nid, "failed")
             elif node["kind"] == "tool" and TOOLS[node["tool"]]["effect"] == "read":
                 if n < 3:
-                    set_state(nid, "ready")
-                    ready_at[nid] = time.monotonic() + BACKOFF[n - 1] * backoff_scale
+                    self.set_state(nid, "ready")
+                    self.ready_at[nid] = time.monotonic() + BACKOFF[n - 1] * self.backoff_scale
                 else:
-                    set_state(nid, "failed")
+                    self.set_state(nid, "failed")
             elif node["kind"] == "agent":
                 if n < 2:
-                    set_state(nid, "ready")
-                    ready_at[nid] = time.monotonic()
+                    self.set_state(nid, "ready")
+                    self.ready_at[nid] = time.monotonic()
                 else:
-                    set_state(nid, "failed")
+                    self.set_state(nid, "failed")
             else:  # write tool or code: a person decides
-                set_state(nid, "needs_attention")
+                self.set_state(nid, "needs_attention")
         else:
             s["error"] = s["message"] = None
-            s["output"] = outputs[nid] = out
-            sizes[nid] = size
-            set_state(nid, "done")
+            s["output"] = self.outputs[nid] = out
+            self.sizes[nid] = size
+            self.set_state(nid, "done")
 
-    flush()
-    while True:
-        settle()
-        if any(s["state"] == "failed" for s in steps.values()):
-            for nid, s in steps.items():
-                if s["state"] in ("ready", "pending"):
-                    set_state(nid, "cancelled")
-        else:
-            for nid in [n for n, s in steps.items() if s["state"] == "ready"]:
-                if len(active) >= MAX_CONCURRENCY:
-                    break
-                if ready_at[nid] > time.monotonic():
-                    continue
-                s = steps[nid]
-                if started >= MAX_RUN_STEPS:
-                    s["error"], s["message"] = "max_run_steps", f"run limit {MAX_RUN_STEPS} reached"
-                    set_state(nid, "failed")
-                    continue
-                started += 1
-                s["attempts"] += 1
-                s["started"] = s["started"] or _now()
-                s["state"] = "running"
-                if nodes[nid]["kind"] == "agent" and not agent_fake and client is None:
-                    client = default_client()
-                if nodes[nid]["kind"] == "tool":
-                    deadlines[nid] = time.monotonic() + TOOL_TIMEOUT
-                fut = _spawn(_attempt, nid, nodes[nid], inputs, dict(outputs), run_dir,
-                             s["attempts"], client, agent_fake)
-                active[fut] = nid
-        flush()
-        now = time.monotonic()
-        if not active:
-            waiting = [ready_at[n] for n, s in steps.items() if s["state"] == "ready"]
-            if not waiting:
+    def launch_ready(self):
+        """Start every ready step whose backoff has passed, up to MAX_CONCURRENCY running."""
+        for nid in [n for n, s in self.steps.items() if s["state"] == "ready"]:
+            if len(self.active) >= MAX_CONCURRENCY:
                 break
-            if min(waiting) > now:
-                time.sleep(min(waiting) - now)
-            continue
-        due = [deadlines[nid] - now for nid in active.values() if nid in deadlines]
-        if len(active) < MAX_CONCURRENCY:
-            due += [ready_at[n] - now for n, s in steps.items() if s["state"] == "ready"]
+            if self.ready_at[nid] > time.monotonic():
+                continue
+            s, node = self.steps[nid], self.nodes[nid]
+            if self.started >= MAX_RUN_STEPS:
+                s["error"], s["message"] = "max_run_steps", f"run limit {MAX_RUN_STEPS} reached"
+                self.set_state(nid, "failed")
+                continue
+            self.started += 1
+            s["attempts"] += 1
+            s["started"] = s["started"] or _now()
+            s["state"] = "running"
+            if node["kind"] == "agent" and not self.agent_fake and self.client is None:
+                self.client = default_client()
+            if node["kind"] == "tool":
+                self.deadlines[nid] = time.monotonic() + TOOL_TIMEOUT
+            fut = _spawn(_attempt, nid, node, self.inputs, dict(self.outputs), self.run_dir,
+                         s["attempts"], self.client, self.agent_fake)
+            self.active[fut] = nid
+
+    def collect(self, now):
+        """Wait for a step to end (or a backoff or tool deadline to pass) and record what ended."""
+        due = [self.deadlines[nid] - now for nid in self.active.values() if nid in self.deadlines]
+        if len(self.active) < MAX_CONCURRENCY:
+            due += [self.ready_at[n] - now for n, s in self.steps.items() if s["state"] == "ready"]
         t = max(min(due), 0.001) if due else None
-        finished, _ = wait(active, timeout=t, return_when=FIRST_COMPLETED)
+        finished, _ = wait(self.active, timeout=t, return_when=FIRST_COMPLETED)
         for fut in finished:
-            nid = active.pop(fut)
-            deadlines.pop(nid, None)
-            finish(nid, fut)
-        for fut, nid in list(active.items()):
-            if nid in deadlines and deadlines[nid] <= time.monotonic():
+            nid = self.active.pop(fut)
+            self.deadlines.pop(nid, None)
+            self.finish(nid, fut)
+        for fut, nid in list(self.active.items()):
+            if nid in self.deadlines and self.deadlines[nid] <= time.monotonic():
                 # ponytail: the worker thread is abandoned, not killed; use a subprocess to truly stop a tool
-                del active[fut], deadlines[nid]
+                del self.active[fut], self.deadlines[nid]
                 timed_out: Future = Future()
                 timed_out.set_exception(StepError("timeout", f"tool step exceeded {TOOL_TIMEOUT}s"))
-                finish(nid, timed_out)
-        flush()
+                self.finish(nid, timed_out)
 
-    for nid, s in steps.items():
-        if s["state"] in ("pending", "ready"):
-            set_state(nid, "cancelled")
-    states = {s["state"] for s in steps.values()}
-    rec["state"] = ("failed" if "failed" in states
-                    else "needs_attention" if "needs_attention" in states else "completed")
-    rec["finished"] = _now()
-    _write(run_dir, rec, sizes)
-    return run_dir, rec
+    def loop(self):
+        self.flush()
+        while True:
+            self.settle()
+            if any(s["state"] == "failed" for s in self.steps.values()):
+                for nid, s in self.steps.items():
+                    if s["state"] in ("ready", "pending"):
+                        self.set_state(nid, "cancelled")
+            else:
+                self.launch_ready()
+            self.flush()
+            now = time.monotonic()
+            if not self.active:
+                waiting = [self.ready_at[n] for n, s in self.steps.items() if s["state"] == "ready"]
+                if not waiting:
+                    break
+                if min(waiting) > now:
+                    time.sleep(min(waiting) - now)
+                continue
+            self.collect(now)
+            self.flush()
+
+    def close(self):
+        for nid, s in self.steps.items():
+            if s["state"] in ("pending", "ready"):
+                self.set_state(nid, "cancelled")
+        states = {s["state"] for s in self.steps.values()}
+        self.rec["state"] = ("failed" if "failed" in states
+                             else "needs_attention" if "needs_attention" in states else "completed")
+        self.rec["finished"] = _now()
+        _write(self.run_dir, self.rec, self.sizes)
+
+
+def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=1.0):
+    errors = [i for i in validate(defn) if i["level"] == "error"]
+    if errors:
+        raise ValueError("; ".join(map(format_issue, errors)))
+    run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
+    run_dir = Path(runs_dir) / run_id
+    run_dir.mkdir(parents=True)
+    r = _Run(defn, inputs, run_dir, run_id, client, agent_fake, backoff_scale)
+    r.loop()
+    r.close()
+    return run_dir, r.rec
 
 
 def resolve_step(run_dir: Path, node_id: str) -> dict:
