@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from braid.steps import StepError, TOOLS, run_code, run_tool
+from braid.steps import TOOLS, StepError, run_code, run_tool
 
 
 def test_echo():

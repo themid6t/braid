@@ -63,7 +63,7 @@ def run_code(code: str, input_value, workdir: Path, timeout: float) -> Any:
             # ponytail: grandchildren not killed; use a process group if scripts spawn
             rc = subprocess.run(
                 [sys.executable, "step.py"], cwd=workdir, stdout=log,
-                stderr=subprocess.STDOUT, timeout=timeout,
+                stderr=subprocess.STDOUT, timeout=timeout, check=False,
             ).returncode
     except subprocess.TimeoutExpired:
         raise StepError("timeout") from None
