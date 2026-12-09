@@ -20,3 +20,7 @@ braid was built end to end by [kiln](https://github.com/themid6t/kiln), a centra
 ## What kiln learned
 
 Two builders broke kiln's own rules: one committed before lint passed, one wrote tests alongside the code instead of first. `/kiln:learn` turned both into structure in kiln 0.2.1: builders now commit with one chained `test && lint && git commit` command, and must show the failing test they saw before their change.
+
+## 0.1.1: code-quality pass
+
+A whole-codebase review (Opus) said SHIP but found 15 issues, including three crash or hang cases at the edges of validation and tests that still passed when the retry backoff was deleted. kiln fixed all of them: builder (4 commits) → comment-trimmer (nothing to trim) → verifier and reviewer in parallel (PASS / SHIP with 6 more) → one fix round → verifier PASS. Tests went from 110 to 133 and coverage from 96% to 99%. New in behaviour: tool steps now time out at 120 s, nullable object schemas are sent to Claude as `anyOf`, and bad flow files give clean errors instead of tracebacks.

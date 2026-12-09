@@ -1,6 +1,6 @@
 [project]
 name = "braid"
-version = "0.1.0"
+version = "0.1.1"
 description = "A tiny standalone DAG runner for tool, code and agent steps"
 license = "MIT"
 readme = "README.md"
