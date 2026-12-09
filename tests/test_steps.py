@@ -1,4 +1,6 @@
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
@@ -57,3 +59,30 @@ def test_code_bad_output_values(tmp_path, raw):
 def test_code_stdin_is_closed(tmp_path):
     code = "import sys, json; json.dump(sys.stdin.read(), open('output.json','w'))"
     assert run_code(code, {}, tmp_path / "w", 10) == ""
+
+
+def test_code_output_too_large(tmp_path, monkeypatch):
+    monkeypatch.setattr("braid.steps.STEP_OUTPUT_MAX_BYTES", 10)
+    with pytest.raises(StepError) as e:
+        run_code("open('output.json','w').write('\"' + 'x' * 50 + '\"')", None, tmp_path, 10)
+    assert e.value.error_class == "output_too_large"
+
+
+def test_http_get_local_server():
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write("héllo".encode())
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        out = run_tool("http_get", {"url": f"http://127.0.0.1:{srv.server_port}/"})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert out == {"status": 200, "text": "héllo"}

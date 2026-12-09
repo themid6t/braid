@@ -109,3 +109,12 @@ def test_when_on_possibly_skipped_node_does_not_warn():
     a = {"kind": "code", "code": "x", "when": {"path": "inputs.p", "op": "exists"}}
     b = {"kind": "code", "code": "x", "when": {"path": "a.output.v", "op": "exists"}}
     assert validate(flow(a=a, b=b)) == []
+
+
+def test_structural_errors():
+    big = flow(a={"kind": "code", "code": "x", "inputs": {"t": "y" * 270_000}})
+    assert has(validate(big), None, "definition")
+    assert has(validate(flow(a={"kind": "tool", "tool": "echo", "args": {"x": "{{oops}}"}})), "a", "args")
+    assert has(validate(flow(a=5)), "a", "kind")
+    assert has(validate(flow(a={"kind": "code", "code": 1})), "a", "code")
+    assert has(validate(flow(a={"kind": "agent", "prompt": 1, "schema": {"type": "object"}})), "a", "prompt")

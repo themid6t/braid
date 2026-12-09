@@ -1,5 +1,7 @@
 import json
 import threading
+import time
+from itertools import pairwise
 from types import SimpleNamespace
 
 import pytest
@@ -160,7 +162,8 @@ def test_agent_fake_needs_no_client(tmp_path):
 
 def test_concurrency_is_bounded_and_parallel(tmp_path, monkeypatch):
     lock = threading.Lock()
-    barrier = threading.Barrier(2, timeout=10)  # two steps must be inside at once
+    # a full wave must be inside at once; the pause keeps over-launched steps overlapping
+    barrier = threading.Barrier(engine.MAX_CONCURRENCY, timeout=10)
     cur = peak = 0
 
     def fn(args, timeout):
@@ -169,15 +172,16 @@ def test_concurrency_is_bounded_and_parallel(tmp_path, monkeypatch):
             cur += 1
             peak = max(peak, cur)
         barrier.wait()
+        time.sleep(0.05)
         with lock:
             cur -= 1
         return {}
 
     monkeypatch.setitem(steps.TOOLS, "slow", {"effect": "read", "required": [], "fn": fn})
-    defn = flow({f"n{i}": {"kind": "tool", "tool": "slow", "args": {}} for i in range(6)})
+    defn = flow({f"n{i}": {"kind": "tool", "tool": "slow", "args": {}} for i in range(2 * engine.MAX_CONCURRENCY)})
     _, rec = go(defn, tmp_path)
     assert rec["state"] == "completed"
-    assert 2 <= peak <= engine.MAX_CONCURRENCY
+    assert peak == engine.MAX_CONCURRENCY
 
 
 def test_max_run_steps(tmp_path, monkeypatch):
@@ -218,3 +222,46 @@ def test_tool_timeout_is_an_error_class(tmp_path, monkeypatch, effect, state, at
     a = rec["steps"]["a"]
     assert (a["state"], a["attempts"], a["error"]) == (state, attempts, "timeout")
     assert rec["state"] == run_state
+
+
+def test_backoff_gaps_follow_the_table(tmp_path, monkeypatch):
+    scale, times = 0.02, []
+
+    def fn(args, timeout):
+        times.append(time.monotonic())
+        raise OSError("boom")
+
+    monkeypatch.setitem(steps.TOOLS, "bad", {"effect": "read", "required": [], "fn": fn})
+    defn = flow({"a": {"kind": "tool", "tool": "bad", "args": {}}})
+    _, rec = engine.run(defn, {}, tmp_path, backoff_scale=scale)
+    assert rec["steps"]["a"]["attempts"] == 3
+    gaps = [b - a for a, b in pairwise(times)]
+    for gap, base in zip(gaps, engine.BACKOFF):
+        assert base * scale <= gap < base * scale + 1  # sleeps never undershoot; 1 s of slack above
+
+
+def test_failure_cancels_sibling_in_backoff(tmp_path, monkeypatch):
+    monkeypatch.setitem(steps.TOOLS, "bad", flaky(99, []))
+    defn = flow({
+        "r": {"kind": "tool", "tool": "bad", "args": {}},
+        "skip": echo({}, when={"path": "inputs.go", "op": "==", "value": True}),
+        "ok": echo({"v": 1}),
+        "bad": echo({"a": "{{ok.output.v}}", "x": "{{skip.output.v}}"}),
+    }, {"go": {"type": "boolean"}})
+    _, rec = engine.run(defn, {"go": False}, tmp_path, backoff_scale=1000)
+    assert (rec["steps"]["r"]["state"], rec["steps"]["r"]["attempts"]) == ("cancelled", 1)
+    assert rec["steps"]["bad"]["state"] == "failed" and rec["state"] == "failed"
+
+
+def test_failing_code_step_needs_attention_and_keeps_log(tmp_path):
+    defn = flow({"c": {"kind": "code", "code": "print('hello'); raise SystemExit(3)"}})
+    run_dir, rec = go(defn, tmp_path)
+    assert (rec["steps"]["c"]["state"], rec["steps"]["c"]["error"]) == ("needs_attention", "code_error")
+    assert "hello" in (run_dir / "c-1" / "log.txt").read_text()
+
+
+def test_default_client_is_built_lazily(tmp_path, monkeypatch):
+    client, _ = fake_client(['{"n": 1}'])
+    monkeypatch.setattr(engine, "default_client", lambda: client)
+    _, rec = go(agent_flow(), tmp_path)
+    assert rec["steps"]["a"]["output"] == {"n": 1}

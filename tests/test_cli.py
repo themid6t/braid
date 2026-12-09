@@ -66,3 +66,19 @@ def test_non_object_input_declaration_run_exits_2(tmp_path, capsys):
     f = tmp_path / "f.json"
     f.write_text(json.dumps({"inputs": {"x": 1}, "nodes": {}}))
     assert main(["run", str(f), "--input", "x=1"]) == 2
+
+
+def test_bad_json_input_exits_2(tmp_path, capsys):
+    f = tmp_path / "f.json"
+    f.write_text(json.dumps({"inputs": {"n": {"type": "integer"}}, "nodes": {}}))
+    assert main(["run", str(f), "--runs-dir", str(tmp_path / "r"), "--input", "n=abc"]) == 2
+    assert "not valid JSON" in capsys.readouterr().out
+
+
+def test_resolve_success(tmp_path, capsys):
+    f = tmp_path / "f.json"
+    f.write_text(json.dumps({"nodes": {"c": {"kind": "code", "code": "raise SystemExit(1)"}}}))
+    assert main(["run", str(f), "--runs-dir", str(tmp_path / "r")]) == 1
+    (run_dir,) = (tmp_path / "r").iterdir()
+    assert main(["resolve", str(run_dir), "c"]) == 0
+    assert "resolved" in capsys.readouterr().out
