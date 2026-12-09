@@ -11,7 +11,7 @@ from braid.flow import validate
 
 def format_run(rec: dict) -> str:
     rows = [(n, s["kind"], s["state"], str(s["attempts"]), s["error"] or "") for n, s in rec["steps"].items()]
-    w = [max(len(r[i]) for r in rows) for i in range(4)]
+    w = [max((len(r[i]) for r in rows), default=0) for i in range(4)]
     lines = ["  ".join(c.ljust(w[i]) for i, c in enumerate(r[:4])) + "  " + r[4] for r in rows]
     lines = [ln.rstrip() for ln in lines]
     return "\n".join([*lines, f"run {rec['run_id']}: {rec['state']}", f"digest {rec['digest']}"])
@@ -64,14 +64,14 @@ def main(argv: list[str] | None = None) -> int:
         return int(any(i["level"] == "error" for i in issues))
     if a.cmd == "run":
         defn = _load(a.flow)
+        issues = validate(defn)
+        if any(i["level"] == "error" for i in issues):
+            print(_issues(issues))
+            return 2
         try:
             inputs = _parse_inputs(defn, a.input)
         except ValueError as e:
             print(e)
-            return 2
-        issues = validate(defn)
-        if any(i["level"] == "error" for i in issues):
-            print(_issues(issues))
             return 2
         run_dir, rec = engine.run(defn, inputs, a.runs_dir, agent_fake=a.agent_fake)
         print(format_run(rec))

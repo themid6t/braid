@@ -50,7 +50,7 @@ def _get(ref: str, inputs: dict, outputs: dict):
     for seg in path:
         if isinstance(cur, dict) and seg in cur:
             cur = cur[seg]
-        elif isinstance(cur, list) and seg.isdigit() and int(seg) < len(cur):
+        elif isinstance(cur, list) and seg.isdecimal() and int(seg) < len(cur):
             cur = cur[int(seg)]
         else:
             return _MISSING
@@ -88,7 +88,7 @@ def when_paths(when) -> list[str]:
     if not isinstance(when, dict):
         return []
     if "all" in when or "any" in when:
-        return [p for sub in when.get("all", []) + when.get("any", []) for p in when_paths(sub)]
+        return [p for k in ("all", "any") if isinstance(when.get(k), list) for sub in when[k] for p in when_paths(sub)]
     return [when["path"]] if isinstance(when.get("path"), str) else []
 
 
@@ -136,12 +136,23 @@ ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 OPS = ("==", "!=", ">", ">=", "<", "<=", "exists")
 
 
-def _when_ops(when) -> list[str]:
+def _when_error(when) -> str | None:
     if not isinstance(when, dict):
-        return []
+        return "when must be an object"
     if "all" in when or "any" in when:
-        return [o for sub in when.get("all", []) + when.get("any", []) for o in _when_ops(sub)]
-    return [when.get("op")]
+        subs = when["all"] if "all" in when else when["any"]
+        if not isinstance(subs, list):
+            return "all/any must be a list of conditions"
+        return next(filter(None, map(_when_error, subs)), None)
+    if not isinstance(when.get("path"), str):
+        return "when needs a string path"
+    if when.get("op") not in OPS:
+        return f"op must be one of {' '.join(OPS)}"
+    return None
+
+
+def _after_ok(after) -> bool:
+    return isinstance(after, list) and all(isinstance(a, str) for a in after)
 
 
 def validate(defn: dict) -> list[dict]:
@@ -180,7 +191,7 @@ def validate(defn: dict) -> list[dict]:
             continue
         kind = n.get("kind")
         if kind == "tool":
-            if n.get("tool") not in TOOLS:
+            if not isinstance(n.get("tool"), str) or n["tool"] not in TOOLS:
                 add("error", nid, "tool", f"unknown tool {n.get('tool')!r}")
             else:
                 args = n.get("args")
@@ -201,6 +212,8 @@ def validate(defn: dict) -> list[dict]:
         elif kind == "agent":
             if not isinstance(n.get("prompt"), str):
                 add("error", nid, "prompt", "prompt must be a string")
+            if any(parse_ref(r) and parse_ref(r)[0] != "inputs" for r in refs(n.get("prompt"))):
+                add("warning", nid, "prompt", "prompt references node outputs; pass them via inputs")
             s = n.get("schema")
             if not isinstance(s, dict) or s.get("type") != "object":
                 add("error", nid, "schema", 'schema must be an object with type "object"')
@@ -209,17 +222,18 @@ def validate(defn: dict) -> list[dict]:
         for f in ("args", "inputs", "prompt"):
             check_refs(nid, f, refs(n.get(f)))
         check_refs(nid, "when", when_paths(n.get("when")))
-        if any(o not in OPS for o in _when_ops(n.get("when"))):
-            add("error", nid, "when", f"op must be one of {' '.join(OPS)}")
+        err = _when_error(n["when"]) if n.get("when") is not None else None
+        if err:
+            add("error", nid, "when", err)
         after = n.get("after", [])
-        if not isinstance(after, list) or any(a not in nodes for a in after):
+        if not _after_ok(after) or any(a not in nodes for a in after):
             add("error", nid, "after", "after must list existing node ids")
 
     # graph over existing nodes
     data, order = {}, {}
     for nid, n in nodes.items():
         if isinstance(n, dict):
-            d, a = edges(n) if isinstance(n.get("after", []), list) else (edges({**n, "after": []})[0], set())
+            d, a = edges(n) if _after_ok(n.get("after", [])) else (edges({**n, "after": []})[0], set())
             data[nid] = d & nodes.keys()
             order[nid] = (d | a) & nodes.keys()
     indeg = {k: len(v) for k, v in order.items()}

@@ -44,3 +44,16 @@ def test_code_no_output(tmp_path):
     with pytest.raises(StepError) as e:
         run_code("pass", None, tmp_path, 10)
     assert e.value.error_class == "no_output"
+
+
+@pytest.mark.parametrize("raw", ["NaN", "Infinity", '{"a": -Infinity}', "\xff"])
+def test_code_bad_output_values(tmp_path, raw):
+    code = f"open('output.json','wb').write({raw!r}.encode('latin-1'))"
+    with pytest.raises(StepError) as e:
+        run_code(code, {}, tmp_path / "w", 10)
+    assert e.value.error_class == "bad_output"
+
+
+def test_code_stdin_is_closed(tmp_path):
+    code = "import sys, json; json.dump(sys.stdin.read(), open('output.json','w'))"
+    assert run_code(code, {}, tmp_path / "w", 10) == ""

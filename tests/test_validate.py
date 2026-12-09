@@ -1,3 +1,5 @@
+import pytest
+
 from braid.flow import validate
 
 
@@ -8,7 +10,7 @@ def flow(**nodes):
 GOOD = flow(
     a={"kind": "tool", "tool": "read_file", "args": {"path": "{{inputs.p}}"}},
     b={"kind": "code", "code": "print(1)", "inputs": {"t": "{{a.output.text}}"}},
-    c={"kind": "agent", "prompt": "x {{b.output.n}}", "schema": {"type": "object"}},
+    c={"kind": "agent", "prompt": "x {{inputs.p}}", "inputs": {"n": "{{b.output.n}}"}, "schema": {"type": "object"}},
 )
 
 
@@ -65,3 +67,29 @@ def test_may_skip_warning():
     opt = flow(a=a, b={"kind": "code", "code": "x", "inputs": {"v": "{{a.output.v?}}"}})
     assert has(validate(req), "b", "inputs", "warning")
     assert validate(opt) == []
+
+
+@pytest.mark.parametrize(
+    "patch,field",
+    [
+        ({"when": {"all": "x"}}, "when"),
+        ({"when": {"any": [1]}}, "when"),
+        ({"when": "x"}, "when"),
+        ({"when": {"op": "=="}}, "when"),
+        ({"when": {"path": "inputs.p"}}, "when"),
+        ({"tool": ["x"]}, "tool"),
+        ({"after": [["x"]]}, "after"),
+        ({"after": [3]}, "after"),
+    ],
+)
+def test_malformed_shapes_reported_not_crashing(patch, field):
+    n = {"kind": "tool", "tool": "echo", **patch}
+    assert has(validate(flow(a=n)), "a", field)
+
+
+def test_agent_prompt_node_ref_warns():
+    g = flow(
+        a={"kind": "tool", "tool": "echo"},
+        b={"kind": "agent", "prompt": "see {{a.output.x}}", "schema": {"type": "object"}},
+    )
+    assert has(validate(g), "b", "prompt", "warning")

@@ -108,3 +108,11 @@ def test_edges():
 def test_digest_stable():
     assert digest({"a": 1, "b": {"x": 1, "y": 2}}) == digest({"b": {"y": 2, "x": 1}, "a": 1})
     assert digest({"a": 1}) != digest({"a": 2})
+
+
+def test_superscript_index_is_missing_not_crash():
+    from braid.flow import lookup
+    from braid.steps import StepError
+
+    with pytest.raises(StepError):
+        lookup("a.output.²", {}, {"a": [1, 2, 3]})

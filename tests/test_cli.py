@@ -37,3 +37,16 @@ def test_run_show_resolve_and_inputs(tmp_path, monkeypatch, capsys):
     assert main(["resolve", str(run_dir), "post"]) == 1
     assert main([*args, "--input", "bogus=1"]) == 2
     assert main(args) == 2  # missing declared input
+
+
+def test_run_malformed_flow_exits_2(tmp_path, capsys):
+    bad = tmp_path / "bad.json"
+    bad.write_text("[]")
+    assert main(["run", str(bad)]) == 2
+    assert "error" in capsys.readouterr().out
+
+
+def test_format_run_empty_nodes():
+    from braid.cli import format_run
+
+    assert "run r: completed" in format_run({"steps": {}, "run_id": "r", "state": "completed", "digest": "d"})

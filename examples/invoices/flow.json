@@ -29,6 +29,7 @@
       },
       "schema": {
         "type": "object",
+        "additionalProperties": false,
         "required": [
           "overdue_count",
           "summary"
