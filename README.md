@@ -1,0 +1,37 @@
+# braid
+
+A small runner for JSON DAG flows. A flow is a set of nodes of three kinds: `tool` (built-in `read_file`, `write_file`, `http_get`), `code` (a Python script run as a subprocess) and `agent` (one Claude call returning schema-checked JSON). Steps pass data with `{{node.output.field}}` templates, can be gated with `when`, run in parallel where the graph allows, and each run is recorded in `runs/<run_id>/run.json`. The full spec is `docs/scope.md`.
+
+## Install
+
+```
+uv sync
+```
+
+Real `agent` steps need `ANTHROPIC_API_KEY`. Use `--agent-fake` to run offline.
+
+## Commands
+
+```
+uv run braid validate FLOW
+uv run braid run FLOW [--input key=value ...] [--runs-dir DIR] [--agent-fake]
+uv run braid show RUN_DIR
+uv run braid resolve RUN_DIR NODE    # mark a needs_attention step resolved
+```
+
+`run` exits 0 only if the run completed; 2 for bad inputs or an invalid flow.
+
+## Example
+
+From the repo root:
+
+```
+uv run braid validate examples/invoices/flow.json
+uv run braid run examples/invoices/flow.json --input since=2026-11-01 --agent-fake
+```
+
+The flow reads sample emails, extracts invoices with a code step, has an agent count the overdue ones, and writes a summary only if any are overdue (`post` is `skipped` under `--agent-fake`).
+
+## Out of scope
+
+Postgres, claims, leases and slots; approvals; vault; connectors; triggers and scheduling; budgets; telemetry; UI; re-running or continuing a run after `resolve`; cancelling a run from outside; full JSON Schema validation.

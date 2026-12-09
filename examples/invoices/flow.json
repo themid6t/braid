@@ -1,0 +1,60 @@
+{
+  "inputs": {
+    "since": {
+      "type": "string"
+    }
+  },
+  "nodes": {
+    "fetch": {
+      "kind": "tool",
+      "tool": "read_file",
+      "args": {
+        "path": "examples/invoices/emails.json"
+      }
+    },
+    "extract": {
+      "kind": "code",
+      "timeout_seconds": 60,
+      "code": "import json, re\nfrom datetime import date\n\nd = json.load(open(\"input.json\"))\nrows = []\nfor m in json.loads(d[\"mails\"]):\n    if m[\"date\"] < d[\"since\"]:\n        continue\n    b = m[\"body\"]\n    rows.append({\n        \"invoice\": re.search(r\"Invoice (INV-\\w+)\", b).group(1),\n        \"amount\": re.search(r\"Amount: \\$([\\d.,]+)\", b).group(1),\n        \"due\": re.search(r\"Due: (\\d{4}-\\d{2}-\\d{2})\", b).group(1),\n    })\njson.dump({\"today\": date.today().isoformat(), \"rows\": rows}, open(\"output.json\", \"w\"))\n",
+      "inputs": {
+        "since": "{{inputs.since}}",
+        "mails": "{{fetch.output.text}}"
+      }
+    },
+    "classify": {
+      "kind": "agent",
+      "prompt": "Which of these invoices are overdue as of `today`? Count them and write a one-paragraph summary.",
+      "inputs": {
+        "invoices": "{{extract.output}}"
+      },
+      "schema": {
+        "type": "object",
+        "required": [
+          "overdue_count",
+          "summary"
+        ],
+        "properties": {
+          "overdue_count": {
+            "type": "integer"
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "post": {
+      "kind": "tool",
+      "tool": "write_file",
+      "args": {
+        "path": "runs/invoices-summary.txt",
+        "text": "{{classify.output.summary}}"
+      },
+      "when": {
+        "path": "classify.output.overdue_count",
+        "op": ">",
+        "value": 0
+      }
+    }
+  }
+}

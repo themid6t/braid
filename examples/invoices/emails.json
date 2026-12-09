@@ -1,0 +1,6 @@
+[
+  {"from": "billing@acme.example", "subject": "Invoice INV-1001", "date": "2026-10-12", "body": "Invoice INV-1001\nAmount: $1200.00\nDue: 2026-10-31"},
+  {"from": "ar@globex.example", "subject": "Invoice INV-2040", "date": "2026-11-03", "body": "Invoice INV-2040\nAmount: $349.50\nDue: 2026-11-20"},
+  {"from": "pay@initech.example", "subject": "Invoice INV-3377", "date": "2026-11-18", "body": "Invoice INV-3377\nAmount: $87.00\nDue: 2026-12-05"},
+  {"from": "billing@umbrella.example", "subject": "Invoice INV-4410", "date": "2026-12-01", "body": "Invoice INV-4410\nAmount: $5400.25\nDue: 2026-12-31"}
+]

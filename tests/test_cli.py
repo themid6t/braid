@@ -1,0 +1,39 @@
+import json
+from pathlib import Path
+
+from braid.cli import main
+
+ROOT = Path(__file__).resolve().parent.parent
+FLOW = "examples/invoices/flow.json"
+
+
+def test_validate_example_ok(monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    assert main(["validate", FLOW]) == 0
+    assert capsys.readouterr().out.strip() == "ok"
+
+
+def test_validate_bad_flow(tmp_path, capsys):
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"nodes": {"a": {"kind": "nope"}}}))
+    assert main(["validate", str(bad)]) == 1
+    assert "error" in capsys.readouterr().out
+
+
+def test_run_show_resolve_and_inputs(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    args = ["run", FLOW, "--runs-dir", str(tmp_path), "--agent-fake"]
+    assert main([*args, "--input", "since=2026-11-01"]) == 0
+    out = capsys.readouterr().out
+    assert "run " in out and ": completed" in out
+    (run_dir,) = tmp_path.iterdir()
+    rec = json.loads((run_dir / "run.json").read_text())
+    st = {k: v["state"] for k, v in rec["steps"].items()}
+    assert st == {"fetch": "done", "extract": "done", "classify": "done", "post": "skipped"}
+    assert rec["steps"]["extract"]["output"]["rows"]
+    assert rec["state"] == "completed"
+    assert main(["show", str(run_dir)]) == 0
+    assert "post" in capsys.readouterr().out
+    assert main(["resolve", str(run_dir), "post"]) == 1
+    assert main([*args, "--input", "bogus=1"]) == 2
+    assert main(args) == 2  # missing declared input
