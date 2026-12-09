@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from braid.cli import main
+from braid.cli import format_run, main
 
 ROOT = Path(__file__).resolve().parent.parent
 FLOW = "examples/invoices/flow.json"
@@ -47,8 +47,6 @@ def test_run_malformed_flow_exits_2(tmp_path, capsys):
 
 
 def test_format_run_empty_nodes():
-    from braid.cli import format_run
-
     assert "run r: completed" in format_run({"steps": {}, "run_id": "r", "state": "completed", "digest": "d"})
 
 

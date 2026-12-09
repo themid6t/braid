@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from braid import engine
-from braid.flow import validate
+from braid.flow import format_issue, validate
 
 
 def format_run(rec: dict) -> str:
@@ -18,7 +18,7 @@ def format_run(rec: dict) -> str:
 
 
 def _issues(issues) -> str:
-    return "\n".join(f"{i['level']} {i['node'] or '-'}.{i['field']}: {i['message']}" for i in issues)
+    return "\n".join(f"{i['level']} {format_issue(i)}" for i in issues)
 
 
 def _parse_inputs(defn, pairs):

@@ -2,10 +2,11 @@ import hashlib
 import json
 import re
 
-from braid.steps import StepError
+from braid.steps import CODE_TIMEOUT_MAX, TOOLS, StepError
 
 REF = re.compile(r"\{\{\s*([^{}\s]+)\s*\}\}")
 _MISSING = object()
+FIELDS = ("args", "inputs", "prompt")  # node fields that hold templates
 
 
 def canonical(defn: dict) -> bytes:
@@ -122,7 +123,7 @@ def eval_when(when: dict, inputs: dict, outputs: dict) -> bool:
 
 
 def edges(node: dict) -> tuple[set[str], set[str]]:
-    all_refs = [r for k in ("args", "inputs", "prompt") for r in refs(node.get(k))]
+    all_refs = [r for k in FIELDS for r in refs(node.get(k))]
     all_refs += when_paths(node.get("when"))
     parsed = (parse_ref(r) for r in all_refs)
     return {p[0] for p in parsed if p and p[0] != "inputs"}, set(node.get("after", []))
@@ -134,6 +135,10 @@ MAX_DEFINITION_BYTES = 256 * 1024
 MAX_CODE_BYTES = 64 * 1024
 ID_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 OPS = ("==", "!=", ">", ">=", "<", "<=", "exists")
+
+
+def format_issue(i: dict) -> str:
+    return f"{i['node'] or '-'}.{i['field']}: {i['message']}"
 
 
 def _when_error(when) -> str | None:
@@ -156,8 +161,6 @@ def _after_ok(after) -> bool:
 
 
 def validate(defn: dict) -> list[dict]:
-    from braid.steps import CODE_TIMEOUT_MAX, TOOLS
-
     issues: list[dict] = []
 
     def add(level, node, field, message):
@@ -223,7 +226,7 @@ def validate(defn: dict) -> list[dict]:
                 add("error", nid, "schema", 'schema must be an object with type "object"')
         else:
             add("error", nid, "kind", "kind must be tool, code or agent")
-        for f in ("args", "inputs", "prompt"):
+        for f in FIELDS:
             check_refs(nid, f, refs(n.get(f)))
         check_refs(nid, "when", when_paths(n.get("when")))
         err = _when_error(n["when"]) if n.get("when") is not None else None
@@ -268,7 +271,7 @@ def validate(defn: dict) -> list[dict]:
         skip[k] = bool(nodes[k].get("when")) or (bool(data[k]) and all(skip[p] for p in data[k]))
     for k in topo:
         n = nodes[k]
-        for f in ("args", "inputs", "prompt"):
+        for f in FIELDS:
             for r in refs(n.get(f)):
                 p = parse_ref(r)
                 if p and not p[2] and p[0] in skip and skip[p[0]]:

@@ -2,7 +2,6 @@ import json
 import threading
 import time
 from itertools import pairwise
-from types import SimpleNamespace
 
 import pytest
 
@@ -128,18 +127,7 @@ def agent_flow():
     return flow({"a": {"kind": "agent", "prompt": "go", "inputs": {}, "schema": schema}})
 
 
-def fake_client(texts):
-    calls = []
-
-    def create(**kwargs):
-        calls.append(kwargs)
-        text = texts[min(len(calls), len(texts)) - 1]
-        return SimpleNamespace(stop_reason="end_turn", content=[SimpleNamespace(type="text", text=text)])
-
-    return SimpleNamespace(messages=SimpleNamespace(create=create)), calls
-
-
-def test_agent_retries_once_on_bad_output(tmp_path):
+def test_agent_retries_once_on_bad_output(tmp_path, fake_client):
     client, calls = fake_client(["not json", '{"n": 1}'])
     _, rec = go(agent_flow(), tmp_path, client=client)
     a = rec["steps"]["a"]
@@ -147,7 +135,7 @@ def test_agent_retries_once_on_bad_output(tmp_path):
     assert len(calls) == 2
 
 
-def test_agent_always_bad_fails_after_two_calls(tmp_path):
+def test_agent_always_bad_fails_after_two_calls(tmp_path, fake_client):
     client, calls = fake_client(["nope"])
     _, rec = go(agent_flow(), tmp_path, client=client)
     a = rec["steps"]["a"]
@@ -260,7 +248,7 @@ def test_failing_code_step_needs_attention_and_keeps_log(tmp_path):
     assert "hello" in (run_dir / "c-1" / "log.txt").read_text()
 
 
-def test_default_client_is_built_lazily(tmp_path, monkeypatch):
+def test_default_client_is_built_lazily(tmp_path, monkeypatch, fake_client):
     client, _ = fake_client(['{"n": 1}'])
     monkeypatch.setattr(engine, "default_client", lambda: client)
     _, rec = go(agent_flow(), tmp_path)

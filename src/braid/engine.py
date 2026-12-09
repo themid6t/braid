@@ -8,7 +8,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, wait
 from datetime import UTC, datetime
 from pathlib import Path
 
-from braid.flow import digest, edges, eval_when, resolve, validate
+from braid.flow import digest, edges, eval_when, format_issue, resolve, validate
 from braid.steps import (
     CODE_TIMEOUT_DEFAULT,
     DEFAULT_MODEL,
@@ -69,11 +69,11 @@ def _spawn(fn, *args) -> Future:
     return fut
 
 
-def _write(run_dir: Path, rec: dict) -> None:
+def _write(run_dir: Path, rec: dict, sizes: dict) -> None:
     steps = {}
     for nid, s in rec["steps"].items():
         s = dict(s)
-        if s["output"] is not None and len(json.dumps(s["output"]).encode()) > STEP_OUTPUT_INLINE_BYTES:
+        if sizes.get(nid, 0) > STEP_OUTPUT_INLINE_BYTES:
             ref = run_dir / f"{nid}.output.json"
             if not ref.exists():
                 ref.write_text(json.dumps(s["output"], indent=2))
@@ -85,7 +85,7 @@ def _write(run_dir: Path, rec: dict) -> None:
 def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=1.0):
     errors = [i for i in validate(defn) if i["level"] == "error"]
     if errors:
-        raise ValueError("; ".join(f"{i['node'] or '-'}.{i['field']}: {i['message']}" for i in errors))
+        raise ValueError("; ".join(map(format_issue, errors)))
     nodes = defn["nodes"]
     run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
     run_dir = Path(runs_dir) / run_id
@@ -110,6 +110,7 @@ def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=
     active: dict = {}  # future -> step id
     deadlines: dict = {}  # tool step id -> monotonic time its attempt times out
     started = 0  # attempts so far, run-wide
+    sizes: dict = {}  # done step id -> serialised output bytes
     written = None
 
     def set_state(nid, state):
@@ -122,7 +123,7 @@ def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=
         sig = json.dumps([(s["state"], s["attempts"]) for s in steps.values()])
         if sig != written:
             written = sig
-            _write(run_dir, rec)
+            _write(run_dir, rec, sizes)
 
     def settle():
         changed = True
@@ -147,7 +148,8 @@ def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=
         s, node = steps[nid], nodes[nid]
         try:
             out = fut.result()
-            if len(json.dumps(out).encode()) > STEP_OUTPUT_MAX_BYTES:
+            size = len(json.dumps(out).encode())
+            if size > STEP_OUTPUT_MAX_BYTES:
                 raise StepError("output_too_large")
         except Exception as e:  # noqa: BLE001 - any failure is classified, not crashed on
             err = e.error_class if isinstance(e, StepError) else type(e).__name__
@@ -172,6 +174,7 @@ def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=
         else:
             s["error"] = s["message"] = None
             s["output"] = outputs[nid] = out
+            sizes[nid] = size
             set_state(nid, "done")
 
     flush()
@@ -237,7 +240,7 @@ def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=
     rec["state"] = ("failed" if "failed" in states
                     else "needs_attention" if "needs_attention" in states else "completed")
     rec["finished"] = _now()
-    _write(run_dir, rec)
+    _write(run_dir, rec, sizes)
     return run_dir, rec
 
 

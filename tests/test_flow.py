@@ -111,8 +111,5 @@ def test_digest_stable():
 
 
 def test_superscript_index_is_missing_not_crash():
-    from braid.flow import lookup
-    from braid.steps import StepError
-
     with pytest.raises(StepError):
         lookup("a.output.²", {}, {"a": [1, 2, 3]})
