@@ -1,0 +1,67 @@
+from braid.flow import validate
+
+
+def flow(**nodes):
+    return {"inputs": {"p": {}}, "nodes": nodes}
+
+
+GOOD = flow(
+    a={"kind": "tool", "tool": "read_file", "args": {"path": "{{inputs.p}}"}},
+    b={"kind": "code", "code": "print(1)", "inputs": {"t": "{{a.output.text}}"}},
+    c={"kind": "agent", "prompt": "x {{b.output.n}}", "schema": {"type": "object"}},
+)
+
+
+def has(issues, node, field, level="error"):
+    return any(i["node"] == node and i["field"] == field and i["level"] == level for i in issues)
+
+
+def test_valid():
+    assert validate(GOOD) == []
+
+
+def test_not_dict():
+    assert has(validate({"nodes": []}), None, "definition")
+    assert has(validate([]), None, "definition")
+
+
+def test_node_errors():
+    cases = [
+        ("Bad", {"kind": "code", "code": "x"}, "id"),
+        ("n", {"kind": "nope"}, "kind"),
+        ("n", {"kind": "tool", "tool": "zzz", "args": {}}, "tool"),
+        ("n", {"kind": "tool", "tool": "read_file", "args": {}}, "args"),
+        ("n", {"kind": "tool", "tool": "echo", "args": {"x": "{{inputs.q}}"}}, "args"),
+        ("n", {"kind": "tool", "tool": "echo", "args": {"x": "{{zz.output.q}}"}}, "args"),
+        ("n", {"kind": "tool", "tool": "echo", "args": {}, "after": ["zz"]}, "after"),
+        ("n", {"kind": "agent", "prompt": "x", "schema": {"type": "array"}}, "schema"),
+        ("n", {"kind": "code", "code": "x" * 70000}, "code"),
+        ("n", {"kind": "code", "code": "x", "timeout_seconds": 901}, "timeout_seconds"),
+        ("n", {"kind": "code", "code": "x", "when": {"path": "inputs.p", "op": "~", "value": 1}}, "when"),
+        ("n", {"kind": "code", "code": "x", "when": {"path": "inputs.q", "op": "exists"}}, "when"),
+    ]
+    for nid, node, field in cases:
+        assert has(validate(flow(**{nid: node})), nid, field), (node, field)
+
+
+def test_cycle():
+    mk = lambda n: {"kind": "code", "code": "x", "after": [n]}
+    issues = validate(flow(a=mk("c"), b=mk("a"), c=mk("b")))
+    errs = [i for i in issues if i["field"] == "edges"]
+    assert {i["node"] for i in errs} == {"a", "b", "c"}
+    assert all("a" in i["message"] and "b" in i["message"] and "c" in i["message"] for i in errs)
+
+
+def test_depth_and_size():
+    nodes = {f"n{i}": {"kind": "code", "code": "x", "after": [f"n{i-1}"] if i else []} for i in range(21)}
+    assert has(validate(flow(**nodes)), "n20", "edges")
+    nodes = {f"n{i}": {"kind": "code", "code": "x"} for i in range(51)}
+    assert has(validate(flow(**nodes)), None, "nodes")
+
+
+def test_may_skip_warning():
+    a = {"kind": "code", "code": "x", "when": {"path": "inputs.p", "op": "exists"}}
+    req = flow(a=a, b={"kind": "code", "code": "x", "inputs": {"v": "{{a.output.v}}"}})
+    opt = flow(a=a, b={"kind": "code", "code": "x", "inputs": {"v": "{{a.output.v?}}"}})
+    assert has(validate(req), "b", "inputs", "warning")
+    assert validate(opt) == []

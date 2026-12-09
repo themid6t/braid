@@ -126,3 +126,133 @@ def edges(node: dict) -> tuple[set[str], set[str]]:
     all_refs += when_paths(node.get("when"))
     parsed = (parse_ref(r) for r in all_refs)
     return {p[0] for p in parsed if p and p[0] != "inputs"}, set(node.get("after", []))
+
+
+MAX_NODES = 50
+MAX_DEPTH = 20
+MAX_DEFINITION_BYTES = 256 * 1024
+MAX_CODE_BYTES = 64 * 1024
+ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+OPS = ("==", "!=", ">", ">=", "<", "<=", "exists")
+
+
+def _when_ops(when) -> list[str]:
+    if not isinstance(when, dict):
+        return []
+    if "all" in when or "any" in when:
+        return [o for sub in when.get("all", []) + when.get("any", []) for o in _when_ops(sub)]
+    return [when.get("op")]
+
+
+def validate(defn: dict) -> list[dict]:
+    from braid.steps import CODE_TIMEOUT_MAX, TOOLS
+
+    issues: list[dict] = []
+
+    def add(level, node, field, message):
+        issues.append({"level": level, "node": node, "field": field, "message": message})
+
+    nodes = defn.get("nodes") if isinstance(defn, dict) else None
+    declared = defn.get("inputs", {}) if isinstance(defn, dict) else None
+    if not isinstance(nodes, dict) or not isinstance(declared, dict):
+        add("error", None, "definition", "definition must be an object with object nodes (and optional object inputs)")
+        return issues
+    if len(canonical(defn)) > MAX_DEFINITION_BYTES:
+        add("error", None, "definition", f"definition over {MAX_DEFINITION_BYTES} bytes")
+    if len(nodes) > MAX_NODES:
+        add("error", None, "nodes", f"more than {MAX_NODES} nodes")
+
+    def check_refs(nid, field, rs):
+        for r in rs:
+            p = parse_ref(r)
+            if p is None:
+                add("error", nid, field, f"bad reference {r!r}")
+            elif p[0] == "inputs" and p[1][0] not in declared:
+                add("error", nid, field, f"undeclared input {p[1][0]!r}")
+            elif p[0] != "inputs" and p[0] not in nodes:
+                add("error", nid, field, f"unknown node {p[0]!r}")
+
+    for nid, n in nodes.items():
+        if not ID_RE.match(nid):
+            add("error", nid, "id", "id must match ^[a-z][a-z0-9_]{0,39}$")
+        if not isinstance(n, dict):
+            add("error", nid, "kind", "node must be an object")
+            continue
+        kind = n.get("kind")
+        if kind == "tool":
+            if n.get("tool") not in TOOLS:
+                add("error", nid, "tool", f"unknown tool {n.get('tool')!r}")
+            else:
+                args = n.get("args")
+                for k in TOOLS[n["tool"]]["required"]:
+                    if not isinstance(args, dict) or k not in args:
+                        add("error", nid, "args", f"missing required arg {k!r}")
+        elif kind == "code":
+            code = n.get("code")
+            if not isinstance(code, str):
+                add("error", nid, "code", "code must be a string")
+            elif len(code.encode()) > MAX_CODE_BYTES:
+                add("error", nid, "code", f"code over {MAX_CODE_BYTES} bytes")
+            t = n.get("timeout_seconds")
+            if "timeout_seconds" in n and (
+                isinstance(t, bool) or not isinstance(t, (int, float)) or not 1 <= t <= CODE_TIMEOUT_MAX
+            ):
+                add("error", nid, "timeout_seconds", f"must be a number in 1..{CODE_TIMEOUT_MAX}")
+        elif kind == "agent":
+            if not isinstance(n.get("prompt"), str):
+                add("error", nid, "prompt", "prompt must be a string")
+            s = n.get("schema")
+            if not isinstance(s, dict) or s.get("type") != "object":
+                add("error", nid, "schema", 'schema must be an object with type "object"')
+        else:
+            add("error", nid, "kind", "kind must be tool, code or agent")
+        for f in ("args", "inputs", "prompt"):
+            check_refs(nid, f, refs(n.get(f)))
+        check_refs(nid, "when", when_paths(n.get("when")))
+        if any(o not in OPS for o in _when_ops(n.get("when"))):
+            add("error", nid, "when", f"op must be one of {' '.join(OPS)}")
+        after = n.get("after", [])
+        if not isinstance(after, list) or any(a not in nodes for a in after):
+            add("error", nid, "after", "after must list existing node ids")
+
+    # graph over existing nodes
+    data, order = {}, {}
+    for nid, n in nodes.items():
+        if isinstance(n, dict):
+            d, a = edges(n) if isinstance(n.get("after", []), list) else (edges({**n, "after": []})[0], set())
+            data[nid] = d & nodes.keys()
+            order[nid] = (d | a) & nodes.keys()
+    indeg = {k: len(v) for k, v in order.items()}
+    ready = [k for k, c in indeg.items() if c == 0]
+    topo = []
+    while ready:
+        k = ready.pop()
+        topo.append(k)
+        for j, ps in order.items():
+            if k in ps:
+                indeg[j] -= 1
+                if indeg[j] == 0:
+                    ready.append(j)
+    if len(topo) < len(order):
+        cyc = sorted(set(order) - set(topo))
+        for k in cyc:
+            add("error", k, "edges", f"cycle among: {', '.join(cyc)}")
+        return issues
+    depth = {}
+    for k in topo:
+        depth[k] = 1 + max((depth[p] for p in order[k]), default=0)
+    if depth and max(depth.values()) > MAX_DEPTH:
+        deepest = max(depth, key=depth.get)
+        add("error", deepest, "edges", f"chain longer than {MAX_DEPTH} nodes")
+
+    skip = {}
+    for k in topo:
+        skip[k] = bool(nodes[k].get("when")) or (bool(data[k]) and all(skip[p] for p in data[k]))
+    for k in topo:
+        n = nodes[k]
+        for f, rs in [(f, refs(n.get(f))) for f in ("args", "inputs", "prompt")] + [("when", when_paths(n.get("when")))]:
+            for r in rs:
+                p = parse_ref(r)
+                if p and not p[2] and p[0] in skip and skip[p[0]]:
+                    add("warning", k, f, f"{r!r} refers to a node that may be skipped")
+    return issues
