@@ -49,6 +49,7 @@ braid is a tiny, standalone DAG runner for fixed automations: a JSON definition 
 - Each run writes `<runs_dir>/<run_id>/run.json`: digest, inputs, run state, and per step: state, attempts, started/finished, error class, output (or a pointer to `<node>.output.json` when above 64 KB).
 
 **CLI**: `braid validate FLOW.json`, `braid run FLOW.json [--input key=value ...] [--runs-dir DIR]` (prints a per-step table and the run state; exit 0 only when completed), `braid show RUN_DIR`.
+`--agent-fake` makes `agent` steps return the smallest value matching their schema (0, "", false, [], and objects with their required keys) without calling the API, so examples and demos run offline.
 
 **Example**: `examples/invoices/` mirroring the source example: read local sample emails (`read_file`), extract rows with a `code` step, classify overdue with an `agent` step, write a summary with `write_file` only `when` overdue_count > 0.
 
