@@ -1,0 +1,103 @@
+from types import SimpleNamespace
+
+import pytest
+
+from braid.steps import (
+    AGENT_INPUT_MAX_BYTES,
+    StepError,
+    check_schema,
+    fake_value,
+    run_agent,
+)
+
+
+def fake_client(text=None, stop_reason="end_turn"):
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        content = [] if text is None else [SimpleNamespace(type="text", text=text)]
+        return SimpleNamespace(stop_reason=stop_reason, content=content)
+
+    return SimpleNamespace(messages=SimpleNamespace(create=create)), calls
+
+
+SCHEMA = {"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}}
+
+
+def test_valid_output_and_request_shape():
+    client, calls = fake_client('{"n": 3}')
+    assert run_agent("Do it", {"a": "é"}, SCHEMA, "m", client) == {"n": 3}
+    (kw,) = calls
+    assert kw["output_config"] == {"format": {"type": "json_schema", "schema": SCHEMA}}
+    assert kw["model"] == "m"
+    content = kw["messages"][0]["content"]
+    assert content.startswith("Do it")
+    assert '<untrusted_data>\n{"a": "é"}\n</untrusted_data>' in content
+
+
+@pytest.mark.parametrize("text", ['{"n": "x"}', "{}", "not json", None])
+def test_schema_mismatch(text):
+    client, _ = fake_client(text)
+    with pytest.raises(StepError) as e:
+        run_agent("p", {}, SCHEMA, "m", client)
+    assert e.value.error_class == "schema_mismatch"
+
+
+def test_refusal():
+    client, _ = fake_client(None, stop_reason="refusal")
+    with pytest.raises(StepError) as e:
+        run_agent("p", {}, SCHEMA, "m", client)
+    assert e.value.error_class == "refusal"
+
+
+def test_input_too_large_no_call():
+    client, calls = fake_client("{}")
+    with pytest.raises(StepError) as e:
+        run_agent("p", "x" * AGENT_INPUT_MAX_BYTES, SCHEMA, "m", client)
+    assert e.value.error_class == "input_too_large"
+    assert calls == []
+
+
+def test_fake_value():
+    schema = {
+        "type": "object",
+        "required": ["n", "s", "items", "o"],
+        "properties": {
+            "n": {"type": "integer"},
+            "s": {"type": "string"},
+            "items": {"type": "array"},
+            "o": {"type": "object", "required": ["b"], "properties": {"b": {"type": "boolean"}}},
+        },
+    }
+    assert fake_value(schema) == {"n": 0, "s": "", "items": [], "o": {"b": False}}
+    assert fake_value({"type": "null"}) is None
+    assert check_schema(fake_value(schema), schema)
+
+
+@pytest.mark.parametrize(
+    "value,schema,ok",
+    [
+        ({}, {}, True),
+        (1, {"type": "integer"}, True),
+        (True, {"type": "integer"}, False),
+        (True, {"type": "number"}, False),
+        (1.5, {"type": "number"}, True),
+        (1.5, {"type": "integer"}, False),
+        ("a", {"type": "string"}, True),
+        (1, {"type": "string"}, False),
+        (True, {"type": "boolean"}, True),
+        (None, {"type": "null"}, True),
+        (0, {"type": "null"}, False),
+        ([], {"type": "array"}, True),
+        ({}, {"type": "array"}, False),
+        ([1, "a"], {"type": "array", "items": {"type": "integer"}}, False),
+        ([1, 2], {"type": "array", "items": {"type": "integer"}}, True),
+        ({}, {"type": "object", "required": ["a"]}, False),
+        ({"a": 1}, {"type": "object", "required": ["a"]}, True),
+        ({"a": "x"}, {"type": "object", "properties": {"a": {"type": "integer"}}}, False),
+        ({"b": "x"}, {"type": "object", "properties": {"a": {"type": "integer"}}}, True),
+    ],
+)
+def test_check_schema(value, schema, ok):
+    assert check_schema(value, schema) is ok
