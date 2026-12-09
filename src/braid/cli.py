@@ -89,9 +89,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         print(format_run(engine.resolve_step(Path(a.run_dir), a.node)))
         return 0
-    except ValueError as e:
+    except (ValueError, OSError) as e:
         print(e)
-        return 1
+        return 2 if isinstance(e, OSError) else 1
 
 
 if __name__ == "__main__":

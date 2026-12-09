@@ -211,8 +211,10 @@ class _Run:
             self.deadlines.pop(nid, None)
             self.finish(nid, fut)
         for fut, nid in list(self.active.items()):
-            if nid in self.deadlines and self.deadlines[nid] <= time.monotonic():
-                # ponytail: the worker thread is abandoned, not killed; use a subprocess to truly stop a tool
+            if nid in self.deadlines and self.deadlines[nid] <= time.monotonic() and not fut.done():
+                # ponytail: the worker thread is abandoned, not killed; use a subprocess to truly stop a tool.
+                # Abandoned threads don't count toward MAX_CONCURRENCY (up to 3 per hung read tool, bounded by
+                # MAX_RUN_STEPS), and a timed-out write tool's write may still land after needs_attention.
                 del self.active[fut], self.deadlines[nid]
                 timed_out: Future = Future()
                 timed_out.set_exception(StepError("timeout", f"tool step exceeded {TOOL_TIMEOUT}s"))

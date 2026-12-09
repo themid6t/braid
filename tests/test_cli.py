@@ -80,3 +80,8 @@ def test_resolve_success(tmp_path, capsys):
     (run_dir,) = (tmp_path / "r").iterdir()
     assert main(["resolve", str(run_dir), "c"]) == 0
     assert "resolved" in capsys.readouterr().out
+
+
+def test_resolve_missing_run_dir(tmp_path, capsys):
+    assert main(["resolve", str(tmp_path / "nope"), "c"]) == 2
+    assert "nope" in capsys.readouterr().out

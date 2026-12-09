@@ -106,6 +106,18 @@ def test_schema_sent_strict_without_mutating_original(fake_client):
     assert "additionalProperties" not in nested
 
 
+def test_nullable_object_sent_as_strict_anyof(fake_client):
+    orig = {"type": "object", "properties": {"o": {"type": ["object", "null"], "properties": {"x": {"type": "string"}}}}}
+    client, calls = fake_client('{"o": null}')
+    run_agent("p", {}, orig, "m", client)
+    o = calls[0]["output_config"]["format"]["schema"]["properties"]["o"]
+    assert o == {"anyOf": [
+        {"type": "object", "properties": {"x": {"type": "string"}}, "additionalProperties": False},
+        {"type": "null"},
+    ]}
+    assert orig["properties"]["o"]["type"] == ["object", "null"]
+
+
 def test_prompt_counts_toward_input_limit(fake_client):
     client, calls = fake_client("{}")
     with pytest.raises(StepError) as e:

@@ -128,6 +128,11 @@ def default_client():
 def _strict(schema):
     """Copy of schema with additionalProperties: false on every object (required by the API)."""
     if isinstance(schema, dict):
+        t = schema.get("type")
+        if isinstance(t, list) and "null" in t:  # nullable -> anyOf, as the SDK's own transform writes it
+            rest = [x for x in t if x != "null"]
+            body = {**schema, "type": rest[0] if len(rest) == 1 else rest}
+            return {"anyOf": [_strict(body), {"type": "null"}]}
         out = {k: _strict(v) for k, v in schema.items()}
         if out.get("type") == "object":
             out["additionalProperties"] = False

@@ -213,7 +213,7 @@ def test_tool_timeout_is_an_error_class(tmp_path, monkeypatch, effect, state, at
 
 
 def test_backoff_gaps_follow_the_table(tmp_path, monkeypatch):
-    scale, times = 0.02, []
+    scale, times = 0.05, []
 
     def fn(args, timeout):
         times.append(time.monotonic())
@@ -224,8 +224,10 @@ def test_backoff_gaps_follow_the_table(tmp_path, monkeypatch):
     _, rec = engine.run(defn, {}, tmp_path, backoff_scale=scale)
     assert rec["steps"]["a"]["attempts"] == 3
     gaps = [b - a for a, b in pairwise(times)]
+    assert len(gaps) == len(engine.BACKOFF)
     for gap, base in zip(gaps, engine.BACKOFF):
-        assert base * scale <= gap < base * scale + 1  # sleeps never undershoot; 1 s of slack above
+        assert base * scale <= gap < base * scale + 0.4  # never undershoots; small slack above
+    assert gaps[0] < engine.BACKOFF[1] * scale  # a first gap using the second entry would fail here
 
 
 def test_failure_cancels_sibling_in_backoff(tmp_path, monkeypatch):
@@ -253,3 +255,27 @@ def test_default_client_is_built_lazily(tmp_path, monkeypatch, fake_client):
     monkeypatch.setattr(engine, "default_client", lambda: client)
     _, rec = go(agent_flow(), tmp_path)
     assert rec["steps"]["a"]["output"] == {"n": 1}
+
+
+def test_default_client_not_built_for_tool_only_flow(tmp_path, monkeypatch):
+    def boom():
+        raise AssertionError("client built")
+
+    monkeypatch.setattr(engine, "default_client", boom)
+    _, rec = go(flow({"a": echo({"v": 1})}), tmp_path)
+    assert rec["state"] == "completed"
+
+
+def test_tool_finishing_just_past_deadline_keeps_its_result(tmp_path, monkeypatch):
+    real_wait = engine.wait
+
+    def late_wait(*a, **k):
+        res = real_wait(*a, **k)
+        time.sleep(0.5)  # the tool finishes while we are "between" wait() and the deadline check
+        return res
+
+    monkeypatch.setattr(engine, "wait", late_wait)
+    monkeypatch.setattr(engine, "TOOL_TIMEOUT", 0.2)
+    monkeypatch.setitem(steps.TOOLS, "slow", {"effect": "read", "required": [], "fn": lambda a, t: (time.sleep(0.3), {"v": 1})[1]})
+    _, rec = go(flow({"a": {"kind": "tool", "tool": "slow", "args": {}}}), tmp_path)
+    assert (rec["steps"]["a"]["state"], rec["steps"]["a"]["output"]) == ("done", {"v": 1})
