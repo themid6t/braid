@@ -132,7 +132,7 @@ MAX_NODES = 50
 MAX_DEPTH = 20
 MAX_DEFINITION_BYTES = 256 * 1024
 MAX_CODE_BYTES = 64 * 1024
-ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+ID_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 OPS = ("==", "!=", ">", ">=", "<", "<=", "exists")
 
 
@@ -173,6 +173,10 @@ def validate(defn: dict) -> list[dict]:
     if len(nodes) > MAX_NODES:
         add("error", None, "nodes", f"more than {MAX_NODES} nodes")
 
+    for k, d in declared.items():
+        if not isinstance(d, dict):
+            add("error", None, "inputs", f"input {k!r} must be an object")
+
     def check_refs(nid, field, rs):
         for r in rs:
             p = parse_ref(r)
@@ -184,8 +188,8 @@ def validate(defn: dict) -> list[dict]:
                 add("error", nid, field, f"unknown node {p[0]!r}")
 
     for nid, n in nodes.items():
-        if not ID_RE.match(nid):
-            add("error", nid, "id", "id must match ^[a-z][a-z0-9_]{0,39}$")
+        if not ID_RE.fullmatch(nid) or nid == "inputs":
+            add("error", nid, "id", "id must match ^[a-z][a-z0-9_]{0,39}$ and not be 'inputs'")
         if not isinstance(n, dict):
             add("error", nid, "kind", "node must be an object")
             continue
@@ -264,8 +268,8 @@ def validate(defn: dict) -> list[dict]:
         skip[k] = bool(nodes[k].get("when")) or (bool(data[k]) and all(skip[p] for p in data[k]))
     for k in topo:
         n = nodes[k]
-        for f, rs in [(f, refs(n.get(f))) for f in ("args", "inputs", "prompt")] + [("when", when_paths(n.get("when")))]:
-            for r in rs:
+        for f in ("args", "inputs", "prompt"):
+            for r in refs(n.get(f)):
                 p = parse_ref(r)
                 if p and not p[2] and p[0] in skip and skip[p[0]]:
                     add("warning", k, f, f"{r!r} refers to a node that may be skipped")

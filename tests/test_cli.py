@@ -50,3 +50,19 @@ def test_format_run_empty_nodes():
     from braid.cli import format_run
 
     assert "run r: completed" in format_run({"steps": {}, "run_id": "r", "state": "completed", "digest": "d"})
+
+
+def test_missing_or_invalid_flow_file_exits_2(tmp_path, capsys):
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json")
+    for p in (tmp_path / "nope.json", bad):
+        assert main(["run", str(p)]) == 2
+        assert main(["validate", str(p)]) == 2
+    out = capsys.readouterr().out
+    assert "nope.json" in out and "Traceback" not in out
+
+
+def test_non_object_input_declaration_run_exits_2(tmp_path, capsys):
+    f = tmp_path / "f.json"
+    f.write_text(json.dumps({"inputs": {"x": 1}, "nodes": {}}))
+    assert main(["run", str(f), "--input", "x=1"]) == 2

@@ -58,12 +58,18 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("node")
     a = ap.parse_args(argv)
 
+    if a.cmd in ("validate", "run", "show"):
+        try:
+            doc = _load(Path(a.run_dir) / "run.json" if a.cmd == "show" else a.flow)
+        except (OSError, ValueError) as e:
+            print(e)
+            return 2
     if a.cmd == "validate":
-        issues = validate(_load(a.flow))
+        issues = validate(doc)
         print(_issues(issues) or "ok")
         return int(any(i["level"] == "error" for i in issues))
     if a.cmd == "run":
-        defn = _load(a.flow)
+        defn = doc
         issues = validate(defn)
         if any(i["level"] == "error" for i in issues):
             print(_issues(issues))
@@ -78,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"dir {run_dir}")
         return int(rec["state"] != "completed")
     if a.cmd == "show":
-        print(format_run(_load(Path(a.run_dir) / "run.json")))
+        print(format_run(doc))
         return 0
     try:
         print(format_run(engine.resolve_step(Path(a.run_dir), a.node)))

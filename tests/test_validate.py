@@ -93,3 +93,19 @@ def test_agent_prompt_node_ref_warns():
         b={"kind": "agent", "prompt": "see {{a.output.x}}", "schema": {"type": "object"}},
     )
     assert has(validate(g), "b", "prompt", "warning")
+
+
+def test_non_object_input_declaration_is_an_error():
+    g = {"inputs": {"x": 1}, "nodes": {}}
+    assert any("'x'" in i["message"] and i["level"] == "error" for i in validate(g))
+
+
+@pytest.mark.parametrize("nid", ["a\n", "inputs"])
+def test_bad_or_reserved_ids(nid):
+    assert has(validate(flow(**{nid: {"kind": "code", "code": "x"}})), nid, "id")
+
+
+def test_when_on_possibly_skipped_node_does_not_warn():
+    a = {"kind": "code", "code": "x", "when": {"path": "inputs.p", "op": "exists"}}
+    b = {"kind": "code", "code": "x", "when": {"path": "a.output.v", "op": "exists"}}
+    assert validate(flow(a=a, b=b)) == []

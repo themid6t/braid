@@ -2,8 +2,9 @@
 
 import json
 import secrets
+import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from braid.steps import (
     CODE_TIMEOUT_DEFAULT,
     DEFAULT_MODEL,
     STEP_OUTPUT_MAX_BYTES,
+    TOOL_TIMEOUT,
     TOOLS,
     StepError,
     default_client,
@@ -24,7 +26,7 @@ from braid.steps import (
 MAX_CONCURRENCY = 4
 MAX_RUN_STEPS = 200
 STEP_OUTPUT_INLINE_BYTES = 64 * 1024
-BACKOFF = (5, 30, 120)
+BACKOFF = (5, 30)  # waits before attempts 2 and 3
 FINAL = {"template_missing", "output_too_large", "input_too_large", "refusal", "max_run_steps"}
 SETTLED = {"done", "skipped", "resolved"}
 TERMINAL = {"done", "skipped", "failed", "needs_attention", "cancelled", "resolved"}
@@ -51,6 +53,20 @@ def _attempt(node_id, node, inputs, outputs, run_dir, attempt, client, agent_fak
     if agent_fake:
         return fake_value(node["schema"])
     return run_agent(prompt, data, node["schema"], node.get("model", DEFAULT_MODEL), client)
+
+
+def _spawn(fn, *args) -> Future:
+    """Run fn on a daemon thread (a hung tool must not block exit); the result lands in a Future."""
+    fut: Future = Future()
+
+    def target():
+        try:
+            fut.set_result(fn(*args))
+        except BaseException as e:  # noqa: BLE001 - handed to the scheduler
+            fut.set_exception(e)
+
+    threading.Thread(target=target, daemon=True).start()
+    return fut
 
 
 def _write(run_dir: Path, rec: dict) -> None:
@@ -92,6 +108,7 @@ def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=
     outputs: dict = {}  # done step id -> output
     ready_at: dict = {}  # step id -> monotonic time it may start
     active: dict = {}  # future -> step id
+    deadlines: dict = {}  # tool step id -> monotonic time its attempt times out
     started = 0  # attempts so far, run-wide
     written = None
 
@@ -158,48 +175,60 @@ def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=
             set_state(nid, "done")
 
     flush()
-    with ThreadPoolExecutor(MAX_CONCURRENCY) as pool:
-        while True:
-            settle()
-            if any(s["state"] == "failed" for s in steps.values()):
-                for nid, s in steps.items():
-                    if s["state"] in ("ready", "pending"):
-                        set_state(nid, "cancelled")
-            else:
-                for nid in [n for n, s in steps.items() if s["state"] == "ready"]:
-                    if len(active) >= MAX_CONCURRENCY:
-                        break
-                    if ready_at[nid] > time.monotonic():
-                        continue
-                    s = steps[nid]
-                    if started >= MAX_RUN_STEPS:
-                        s["error"], s["message"] = "max_run_steps", f"run limit {MAX_RUN_STEPS} reached"
-                        set_state(nid, "failed")
-                        continue
-                    started += 1
-                    s["attempts"] += 1
-                    s["started"] = s["started"] or _now()
-                    s["state"] = "running"
-                    if nodes[nid]["kind"] == "agent" and not agent_fake and client is None:
-                        client = default_client()
-                    fut = pool.submit(_attempt, nid, nodes[nid], inputs, dict(outputs), run_dir,
-                                      s["attempts"], client, agent_fake)
-                    active[fut] = nid
-            flush()
-            now = time.monotonic()
-            if not active:
-                waiting = [ready_at[n] for n, s in steps.items() if s["state"] == "ready"]
-                if not waiting:
+    while True:
+        settle()
+        if any(s["state"] == "failed" for s in steps.values()):
+            for nid, s in steps.items():
+                if s["state"] in ("ready", "pending"):
+                    set_state(nid, "cancelled")
+        else:
+            for nid in [n for n, s in steps.items() if s["state"] == "ready"]:
+                if len(active) >= MAX_CONCURRENCY:
                     break
-                if min(waiting) > now:
-                    time.sleep(min(waiting) - now)
-                continue
-            later = [ready_at[n] - now for n, s in steps.items() if s["state"] == "ready"]
-            t = max(min(later), 0.001) if later and len(active) < MAX_CONCURRENCY else None
-            finished, _ = wait(active, timeout=t, return_when=FIRST_COMPLETED)
-            for fut in finished:
-                finish(active.pop(fut), fut)
-            flush()
+                if ready_at[nid] > time.monotonic():
+                    continue
+                s = steps[nid]
+                if started >= MAX_RUN_STEPS:
+                    s["error"], s["message"] = "max_run_steps", f"run limit {MAX_RUN_STEPS} reached"
+                    set_state(nid, "failed")
+                    continue
+                started += 1
+                s["attempts"] += 1
+                s["started"] = s["started"] or _now()
+                s["state"] = "running"
+                if nodes[nid]["kind"] == "agent" and not agent_fake and client is None:
+                    client = default_client()
+                if nodes[nid]["kind"] == "tool":
+                    deadlines[nid] = time.monotonic() + TOOL_TIMEOUT
+                fut = _spawn(_attempt, nid, nodes[nid], inputs, dict(outputs), run_dir,
+                             s["attempts"], client, agent_fake)
+                active[fut] = nid
+        flush()
+        now = time.monotonic()
+        if not active:
+            waiting = [ready_at[n] for n, s in steps.items() if s["state"] == "ready"]
+            if not waiting:
+                break
+            if min(waiting) > now:
+                time.sleep(min(waiting) - now)
+            continue
+        due = [deadlines[nid] - now for nid in active.values() if nid in deadlines]
+        if len(active) < MAX_CONCURRENCY:
+            due += [ready_at[n] - now for n, s in steps.items() if s["state"] == "ready"]
+        t = max(min(due), 0.001) if due else None
+        finished, _ = wait(active, timeout=t, return_when=FIRST_COMPLETED)
+        for fut in finished:
+            nid = active.pop(fut)
+            deadlines.pop(nid, None)
+            finish(nid, fut)
+        for fut, nid in list(active.items()):
+            if nid in deadlines and deadlines[nid] <= time.monotonic():
+                # ponytail: the worker thread is abandoned, not killed; use a subprocess to truly stop a tool
+                del active[fut], deadlines[nid]
+                timed_out: Future = Future()
+                timed_out.set_exception(StepError("timeout", f"tool step exceeded {TOOL_TIMEOUT}s"))
+                finish(nid, timed_out)
+        flush()
 
     for nid, s in steps.items():
         if s["state"] in ("pending", "ready"):

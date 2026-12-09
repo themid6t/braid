@@ -97,7 +97,7 @@ _TYPES = {
 
 def check_schema(value, schema: dict) -> bool:
     t = schema.get("type")
-    if t is not None and not _TYPES.get(t, lambda v: False)(value):
+    if t is not None and not any(_TYPES.get(x, lambda v: False)(value) for x in ([t] if isinstance(t, str) else t)):
         return False
     if isinstance(value, dict):
         props = schema.get("properties", {})
@@ -111,6 +111,8 @@ def check_schema(value, schema: dict) -> bool:
 
 def fake_value(schema: dict):
     t = schema.get("type")
+    if isinstance(t, list):
+        t = next((x for x in t if x != "null"), None)
     if t == "object":
         props = schema.get("properties", {})
         return {k: fake_value(props.get(k, {})) for k in schema.get("required", [])}

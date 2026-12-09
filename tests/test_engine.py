@@ -201,3 +201,20 @@ def test_output_too_large_is_final(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "STEP_OUTPUT_MAX_BYTES", 10)
     _, rec = go(flow({"a": echo({"t": "x" * 50})}), tmp_path)
     assert (rec["steps"]["a"]["state"], rec["steps"]["a"]["error"]) == ("failed", "output_too_large")
+
+
+@pytest.mark.parametrize("effect,state,attempts,run_state", [
+    ("read", "failed", 3, "failed"),
+    ("write", "needs_attention", 1, "needs_attention"),
+])
+def test_tool_timeout_is_an_error_class(tmp_path, monkeypatch, effect, state, attempts, run_state):
+    release = threading.Event()
+    monkeypatch.setattr(engine, "TOOL_TIMEOUT", 0.2)
+    monkeypatch.setitem(steps.TOOLS, "hang", {"effect": effect, "required": [], "fn": lambda a, t: release.wait(3)})
+    try:
+        _, rec = go(flow({"a": {"kind": "tool", "tool": "hang", "args": {}}}), tmp_path)
+    finally:
+        release.set()
+    a = rec["steps"]["a"]
+    assert (a["state"], a["attempts"], a["error"]) == (state, attempts, "timeout")
+    assert rec["state"] == run_state

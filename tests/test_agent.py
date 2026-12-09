@@ -136,3 +136,16 @@ def test_default_client_has_no_sdk_retries(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
     c = default_client()
     assert c.max_retries == 0 and isinstance(c, anthropic.Anthropic)
+
+
+def test_list_type_accepts_any_entry():
+    s = {"type": ["string", "null"]}
+    assert check_schema("x", s) and check_schema(None, s)
+    assert not check_schema(3, s)
+    nested = {"type": "object", "properties": {"a": s}}
+    assert check_schema({"a": None}, nested) and not check_schema({"a": 1}, nested)
+
+
+def test_fake_value_list_type_uses_first_non_null():
+    assert fake_value({"type": ["null", "string"]}) == ""
+    assert fake_value({"type": "object", "required": ["a"], "properties": {"a": {"type": ["integer", "null"]}}}) == {"a": 0}
