@@ -35,3 +35,11 @@ The flow reads sample emails, extracts invoices with a code step, has an agent c
 ## Out of scope
 
 Postgres, claims, leases and slots; approvals; vault; connectors; triggers and scheduling; budgets; telemetry; UI; re-running or continuing a run after `resolve`; cancelling a run from outside; full JSON Schema validation.
+
+## How it was built
+
+braid was built end to end by [kiln](https://github.com/themid6t/kiln), an AI software factory for Claude Code. See [docs/built-by-kiln.md](docs/built-by-kiln.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
