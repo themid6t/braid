@@ -147,3 +147,32 @@ def test_list_type_accepts_any_entry():
 def test_fake_value_list_type_uses_first_non_null():
     assert fake_value({"type": ["null", "string"]}) == ""
     assert fake_value({"type": "object", "required": ["a"], "properties": {"a": {"type": ["integer", "null"]}}}) == {"a": 0}
+
+
+def test_truncated_reply_is_its_own_final_error(fake_client):
+    from braid.steps import StepError, run_agent
+
+    client, calls = fake_client('{"a": "trunc', stop_reason="max_tokens")
+    with pytest.raises(StepError) as e:
+        run_agent("p", {}, {"type": "object"}, "m", client, max_tokens=123)
+    assert e.value.error_class == "truncated" and "123" in str(e.value)
+    assert calls[0]["max_tokens"] == 123
+
+
+def test_truncated_is_not_retried(tmp_path, fake_client):
+    from braid import engine
+
+    client, calls = fake_client('{"a": "trunc', stop_reason="max_tokens")
+    defn = {"nodes": {"a": {"kind": "agent", "prompt": "p", "max_tokens": 50, "schema": {"type": "object"}}}}
+    _, rec = engine.run(defn, {}, tmp_path, client=client, backoff_scale=0)
+    a = rec["steps"]["a"]
+    assert (a["state"], a["attempts"], a["error"]) == ("failed", 1, "truncated")
+    assert calls[0]["max_tokens"] == 50
+
+
+def test_default_max_tokens_is_4096(fake_client):
+    from braid.steps import run_agent
+
+    client, calls = fake_client("{}")
+    run_agent("p", {}, {"type": "object"}, "m", client)
+    assert calls[0]["max_tokens"] == 4096

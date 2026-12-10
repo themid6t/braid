@@ -1,5 +1,7 @@
+import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 import urllib.request
@@ -14,6 +16,8 @@ AGENT_TIMEOUT = 120
 CODE_TIMEOUT_DEFAULT = 300
 CODE_TIMEOUT_MAX = 900
 DEFAULT_MODEL = "claude-haiku-5-5"
+DEFAULT_MAX_TOKENS = 4096
+MAX_TOKENS_LIMIT = 64000
 
 
 class StepError(Exception):
@@ -24,7 +28,7 @@ class StepError(Exception):
 
 def _read_file(args, timeout):
     p = args["path"]
-    return {"path": p, "text": Path(p).read_text()}
+    return {"path": p, "text": Path(p).read_text(encoding="utf-8")}
 
 
 def _write_file(args, timeout):
@@ -33,7 +37,7 @@ def _write_file(args, timeout):
         text = json.dumps(text)
     path = Path(p)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     return {"path": p, "bytes": len(text.encode())}
 
 
@@ -80,21 +84,34 @@ def _code_env() -> dict:
     return {k: os.environ[k] for k in CODE_ENV_KEYS if k in os.environ}
 
 
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Kill the script and every process it started (its own session), then reap it."""
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:  # pragma: no cover - Windows has no process groups here
+            proc.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
+    proc.wait()
+
+
 def run_code(code: str, input_value, workdir: Path, timeout: float) -> Any:
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    (workdir / "step.py").write_text(code)
-    (workdir / "input.json").write_text(json.dumps(input_value))
-    try:
-        with open(workdir / "log.txt", "w") as log:
-            # ponytail: grandchildren not killed; use a process group if scripts spawn
-            rc = subprocess.run(
-                [sys.executable, "step.py"], cwd=workdir, stdout=log,
-                stderr=subprocess.STDOUT, timeout=timeout, check=False, stdin=subprocess.DEVNULL,
-                env=_code_env(),
-            ).returncode
-    except subprocess.TimeoutExpired:
-        raise StepError("timeout") from None
+    (workdir / "step.py").write_text(code, encoding="utf-8")
+    (workdir / "input.json").write_text(json.dumps(input_value), encoding="utf-8")
+    with open(workdir / "log.txt", "w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "step.py"], cwd=workdir, stdout=log, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, env=_code_env(), start_new_session=True,
+        )
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise StepError("timeout") from None
+        finally:
+            _kill_group(proc)  # also stops anything the script started and left running
     if rc != 0:
         raise StepError("code_error", f"exit {rc}, see log.txt")
     out = workdir / "output.json"
@@ -103,7 +120,7 @@ def run_code(code: str, input_value, workdir: Path, timeout: float) -> Any:
     if out.stat().st_size > STEP_OUTPUT_MAX_BYTES:
         raise StepError("output_too_large")
     try:
-        return json.loads(out.read_text(), parse_constant=_reject_constant)
+        return json.loads(out.read_text(encoding="utf-8"), parse_constant=_reject_constant)
     except ValueError:  # JSONDecodeError and UnicodeDecodeError
         raise StepError("bad_output") from None
 
@@ -166,7 +183,7 @@ def _strict(schema):
     return schema
 
 
-def run_agent(prompt: str, data, schema: dict, model: str, client) -> Any:
+def run_agent(prompt: str, data, schema: dict, model: str, client, max_tokens: int = DEFAULT_MAX_TOKENS) -> Any:
     # escaping "<" keeps the JSON valid and stops data from closing the delimiter
     payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
     if len((prompt + payload).encode()) > AGENT_INPUT_MAX_BYTES:
@@ -178,13 +195,15 @@ def run_agent(prompt: str, data, schema: dict, model: str, client) -> Any:
     )
     response = client.messages.create(
         model=model,
-        max_tokens=4096,
+        max_tokens=max_tokens,
         messages=[{"role": "user", "content": content}],
         output_config={"format": {"type": "json_schema", "schema": _strict(schema)}},
         timeout=AGENT_TIMEOUT,
     )
     if response.stop_reason == "refusal":
         raise StepError("refusal")
+    if response.stop_reason == "max_tokens":
+        raise StepError("truncated", f"the reply hit max_tokens ({max_tokens}); raise max_tokens on this step")
     text = next((b.text for b in response.content if b.type == "text"), None)
     try:
         value = json.loads(text)
@@ -193,3 +212,12 @@ def run_agent(prompt: str, data, schema: dict, model: str, client) -> Any:
     if not check_schema(value, schema):
         raise StepError("schema_mismatch")
     return value
+
+
+def agent_preflight() -> str | None:
+    """Why a real (non-fake) agent step cannot run here, or None if it can."""
+    if importlib.util.find_spec("anthropic") is None:
+        return "the anthropic package is not installed (run: pip install anthropic), or use --agent-fake"
+    if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
+        return "agent steps need ANTHROPIC_API_KEY (or use --agent-fake to run offline)"
+    return None

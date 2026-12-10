@@ -2,7 +2,7 @@ import hashlib
 import json
 import re
 
-from braid.steps import CODE_TIMEOUT_MAX, TOOLS, StepError
+from braid.steps import CODE_TIMEOUT_MAX, MAX_TOKENS_LIMIT, TOOLS, StepError
 
 REF = re.compile(r"\{\{\s*([^{}\s]+)\s*\}\}")
 _MISSING = object()
@@ -148,11 +148,15 @@ def _when_error(when) -> str | None:
         subs = when["all"] if "all" in when else when["any"]
         if not isinstance(subs, list):
             return "all/any must be a list of conditions"
+        if not subs:
+            return "all/any must not be empty (an empty all is always true, an empty any never)"
         return next(filter(None, map(_when_error, subs)), None)
     if not isinstance(when.get("path"), str):
         return "when needs a string path"
     if when.get("op") not in OPS:
         return f"op must be one of {' '.join(OPS)}"
+    if when["op"] != "exists" and "value" not in when:
+        return f"op {when['op']} needs a value"
     return None
 
 
@@ -264,6 +268,9 @@ def validate(defn: dict) -> list[dict]:
                 add("error", nid, "prompt", "prompt must be a string")
             if any(parse_ref(r) and parse_ref(r)[0] != "inputs" for r in refs(n.get("prompt"))):
                 add("warning", nid, "prompt", "prompt references node outputs; pass them via inputs")
+            mt = n.get("max_tokens")
+            if "max_tokens" in n and (isinstance(mt, bool) or not isinstance(mt, int) or not 1 <= mt <= MAX_TOKENS_LIMIT):
+                add("error", nid, "max_tokens", f"must be an integer in 1..{MAX_TOKENS_LIMIT}")
             s = n.get("schema")
             if not isinstance(s, dict) or s.get("type") != "object":
                 add("error", nid, "schema", 'schema must be an object with type "object"')

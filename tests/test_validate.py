@@ -118,3 +118,32 @@ def test_structural_errors():
     assert has(validate(flow(a=5)), "a", "kind")
     assert has(validate(flow(a={"kind": "code", "code": 1})), "a", "code")
     assert has(validate(flow(a={"kind": "agent", "prompt": 1, "schema": {"type": "object"}})), "a", "prompt")
+
+
+def _tool_with(when):
+    return {"inputs": {"x": {}}, "nodes": {"a": {"kind": "tool", "tool": "echo", "args": {}, "when": when}}}
+
+
+@pytest.mark.parametrize("when", [{"all": []}, {"any": []}, {"path": "inputs.x", "op": "=="},
+                                  {"all": [{"path": "inputs.x", "op": ">"}]}])
+def test_when_that_can_never_work_is_an_error(when):
+    assert [i for i in validate(_tool_with(when)) if i["level"] == "error" and i["field"] == "when"]
+
+
+@pytest.mark.parametrize("when", [{"path": "inputs.x", "op": "exists"}, {"path": "inputs.x", "op": "==", "value": None},
+                                  {"all": [{"path": "inputs.x", "op": "!=", "value": 1}]}])
+def test_valid_when_still_passes(when):
+    assert validate(_tool_with(when)) == []
+
+
+def _agent(**extra):
+    return {"nodes": {"a": {"kind": "agent", "prompt": "p", "schema": {"type": "object"}, **extra}}}
+
+
+@pytest.mark.parametrize("mt", [0, -1, 64001, 1.5, "100", True])
+def test_bad_max_tokens_is_an_error(mt):
+    assert [i for i in validate(_agent(max_tokens=mt)) if i["field"] == "max_tokens"]
+
+
+def test_good_max_tokens_passes():
+    assert validate(_agent(max_tokens=8000)) == []

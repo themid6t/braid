@@ -103,3 +103,35 @@ def test_code_step_does_not_see_secrets(tmp_path, monkeypatch):
     seen = run_code(code, {}, tmp_path / "w", 30)
     assert "ANTHROPIC_API_KEY" not in seen and "MY_TOKEN" not in seen
     assert ("PATH" in seen) == ("PATH" in os.environ)
+
+
+def test_timeout_kills_processes_the_script_started(tmp_path):
+    code = (
+        "import subprocess, time\n"
+        "p = subprocess.Popen(['sleep', '60'])\n"
+        "open('child.pid', 'w').write(str(p.pid))\n"
+        "time.sleep(60)\n"
+    )
+    wd = tmp_path / "w"
+    with pytest.raises(StepError) as e:
+        run_code(code, {}, wd, 1)
+    assert e.value.error_class == "timeout"
+    pid = int((wd / "child.pid").read_text())
+    for _ in range(40):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("grandchild process survived the timeout")
+
+
+def test_files_are_utf8(tmp_path):
+    p = tmp_path / "u.txt"
+    run_tool("write_file", {"path": str(p), "text": "héllo ✓"})
+    assert p.read_bytes() == "héllo ✓".encode()
+    assert run_tool("read_file", {"path": str(p)})["text"] == "héllo ✓"
+    out = run_code("import json; json.dump('✓', open('output.json', 'w', encoding='utf-8'))", {}, tmp_path / "w", 30)
+    assert out == "✓"

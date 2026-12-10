@@ -13,6 +13,7 @@ from pathlib import Path
 from braid.flow import digest, edges, eval_when, format_issue, resolve, validate
 from braid.steps import (
     CODE_TIMEOUT_DEFAULT,
+    DEFAULT_MAX_TOKENS,
     DEFAULT_MODEL,
     STEP_OUTPUT_MAX_BYTES,
     TOOL_TIMEOUT,
@@ -29,7 +30,7 @@ MAX_CONCURRENCY = 4
 MAX_RUN_STEPS = 200
 STEP_OUTPUT_INLINE_BYTES = 64 * 1024
 BACKOFF = (5, 30)  # waits before attempts 2 and 3
-FINAL = {"template_missing", "output_too_large", "input_too_large", "refusal", "max_run_steps", "bad_url"}
+FINAL = {"template_missing", "output_too_large", "input_too_large", "refusal", "max_run_steps", "bad_url", "truncated"}
 # OSError subclasses that name a problem retrying cannot fix
 PERMANENT_OS = (FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError, FileExistsError)
 SETTLED = {"done", "skipped", "resolved"}
@@ -43,7 +44,7 @@ def _now() -> str:
 def _write_atomic(path: Path, text: str) -> None:
     """Write via a temp file and rename, so a reader never sees half a file."""
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
+    tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
 
 
@@ -84,7 +85,8 @@ def _attempt(node_id, node, inputs, outputs, run_dir, attempt, client, agent_fak
     data = resolve(node.get("inputs", {}), inputs, outputs)
     if agent_fake:
         return fake_value(node["schema"])
-    return run_agent(prompt, data, node["schema"], node.get("model", DEFAULT_MODEL), client)
+    return run_agent(prompt, data, node["schema"], node.get("model", DEFAULT_MODEL), client,
+                     node.get("max_tokens", DEFAULT_MAX_TOKENS))
 
 
 def _spawn(fn, *args) -> Future:
@@ -314,7 +316,7 @@ def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=
 
 def resolve_step(run_dir: Path, node_id: str) -> dict:
     path = Path(run_dir) / "run.json"
-    rec = json.loads(path.read_text())
+    rec = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(rec, dict) or not isinstance(rec.get("steps"), dict):
         raise ValueError(f"{path} is not a braid run.json")  # noqa: TRY004 - the CLI reports ValueError
     step = rec["steps"].get(node_id)

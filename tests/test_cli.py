@@ -170,3 +170,26 @@ def test_resolve_updates_the_run_state(tmp_path, capsys):
     (run_dir,) = (tmp_path / "r").iterdir()
     assert main(["resolve", str(run_dir), "c"]) == 0
     assert json.loads((run_dir / "run.json").read_text())["state"] == "completed"
+
+
+def _agent_flow(tmp_path):
+    return _flow(tmp_path, {"nodes": {"a": {"kind": "agent", "prompt": "p", "schema": {"type": "object"}}}})
+
+
+def test_missing_api_key_is_caught_before_the_run(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    assert main(["run", _agent_flow(tmp_path), "--runs-dir", str(tmp_path / "r")]) == 2
+    assert "ANTHROPIC_API_KEY" in capsys.readouterr().out
+    assert not (tmp_path / "r").exists()  # no run directory was created
+
+
+def test_agent_fake_needs_no_api_key(tmp_path, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    assert main(["run", _agent_flow(tmp_path), "--agent-fake", "--runs-dir", str(tmp_path / "r")]) == 0
+
+
+def test_missing_anthropic_package_is_caught(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("braid.steps.importlib.util.find_spec", lambda name: None)
+    assert main(["run", _agent_flow(tmp_path)]) == 2
+    assert "not installed" in capsys.readouterr().out

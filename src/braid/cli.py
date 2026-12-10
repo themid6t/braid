@@ -7,7 +7,7 @@ from pathlib import Path
 
 from braid import engine
 from braid.flow import format_issue, validate
-from braid.steps import check_schema
+from braid.steps import agent_preflight, check_schema
 
 
 def format_run(rec: dict) -> str:
@@ -67,7 +67,7 @@ def _parse_inputs(defn, pairs):
 
 
 def _load(path, strict=False):
-    text = Path(path).read_text()
+    text = Path(path).read_text(encoding="utf-8")
     if not strict:
         return json.loads(text)
     return json.loads(text, object_pairs_hook=_duplicate_keys, parse_constant=_bad_constant)
@@ -110,6 +110,11 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             print(e)
             return 2
+        if not a.agent_fake and any(n.get("kind") == "agent" for n in defn["nodes"].values()):
+            problem = agent_preflight()
+            if problem:
+                print(f"error: {problem}")
+                return 2
         warnings = [i for i in issues if i["level"] == "warning"]
         if warnings:
             print(_issues(warnings), file=sys.stderr)
