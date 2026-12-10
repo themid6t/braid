@@ -1,9 +1,11 @@
 """Scheduler: runs a validated flow on a thread pool and records it in run.json."""
 
 import json
+import os
 import secrets
 import threading
 import time
+import urllib.error
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,13 +29,43 @@ MAX_CONCURRENCY = 4
 MAX_RUN_STEPS = 200
 STEP_OUTPUT_INLINE_BYTES = 64 * 1024
 BACKOFF = (5, 30)  # waits before attempts 2 and 3
-FINAL = {"template_missing", "output_too_large", "input_too_large", "refusal", "max_run_steps"}
+FINAL = {"template_missing", "output_too_large", "input_too_large", "refusal", "max_run_steps", "bad_url"}
+# OSError subclasses that name a problem retrying cannot fix
+PERMANENT_OS = (FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError, FileExistsError)
 SETTLED = {"done", "skipped", "resolved"}
 TERMINAL = {"done", "skipped", "failed", "needs_attention", "cancelled", "resolved"}
 
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write via a temp file and rename, so a reader never sees half a file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def transient(e: BaseException) -> bool:
+    """Could trying a read tool again help? Timeouts, network trouble and HTTP 408/429/5xx can pass;
+    a missing file, a bad argument or an HTTP 404 will fail the same way every time."""
+    if isinstance(e, StepError):
+        return e.error_class == "timeout"
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code in (408, 429) or e.code >= 500
+    if isinstance(e, PERMANENT_OS):
+        return False
+    return isinstance(e, OSError)  # URLError, ConnectionError, TimeoutError, socket errors
+
+
+def run_state(steps: dict) -> str:
+    """The run's state from its steps' states."""
+    states = {s["state"] for s in steps.values()}
+    for state in ("failed", "needs_attention", "cancelled"):
+        if state in states:
+            return state
+    return "completed"
 
 
 def _attempt(node_id, node, inputs, outputs, run_dir, attempt, client, agent_fake):
@@ -76,10 +108,10 @@ def _write(run_dir: Path, rec: dict, sizes: dict) -> None:
         if sizes.get(nid, 0) > STEP_OUTPUT_INLINE_BYTES:
             ref = run_dir / f"{nid}.output.json"
             if not ref.exists():
-                ref.write_text(json.dumps(s["output"], indent=2))
+                _write_atomic(ref, json.dumps(s["output"], indent=2))
             s["output"], s["output_ref"] = None, ref.name
         steps[nid] = s
-    (run_dir / "run.json").write_text(json.dumps({**rec, "steps": steps}, indent=2))
+    _write_atomic(run_dir / "run.json", json.dumps({**rec, "steps": steps}, indent=2))
 
 
 class _Run:
@@ -156,7 +188,7 @@ class _Run:
             if err in FINAL:
                 self.set_state(nid, "failed")
             elif node["kind"] == "tool" and TOOLS[node["tool"]]["effect"] == "read":
-                if n < 3:
+                if n < 3 and transient(e):
                     self.set_state(nid, "ready")
                     self.ready_at[nid] = time.monotonic() + BACKOFF[n - 1] * self.backoff_scale
                 else:
@@ -246,9 +278,19 @@ class _Run:
         for nid, s in self.steps.items():
             if s["state"] in ("pending", "ready"):
                 self.set_state(nid, "cancelled")
-        states = {s["state"] for s in self.steps.values()}
-        self.rec["state"] = ("failed" if "failed" in states
-                             else "needs_attention" if "needs_attention" in states else "completed")
+        self.rec["state"] = run_state(self.steps)
+        self.rec["finished"] = _now()
+        _write(self.run_dir, self.rec, self.sizes)
+
+    def abort(self, exc: BaseException):
+        """The scheduler itself stopped (Ctrl-C or a bug): record that instead of leaving 'running'."""
+        for nid, s in self.steps.items():
+            if s["state"] not in TERMINAL:
+                if s["state"] == "running":
+                    s["error"], s["message"] = "interrupted", "the run stopped while this step was running"
+                self.set_state(nid, "cancelled")
+        self.rec["state"] = "cancelled" if isinstance(exc, KeyboardInterrupt) else "failed"
+        self.rec["error"] = f"{type(exc).__name__}: {exc}"[:500]
         self.rec["finished"] = _now()
         _write(self.run_dir, self.rec, self.sizes)
 
@@ -261,7 +303,11 @@ def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=
     run_dir = Path(runs_dir) / run_id
     run_dir.mkdir(parents=True)
     r = _Run(defn, inputs, run_dir, run_id, client, agent_fake, backoff_scale)
-    r.loop()
+    try:
+        r.loop()
+    except BaseException as e:
+        r.abort(e)
+        raise
     r.close()
     return run_dir, r.rec
 
@@ -269,9 +315,12 @@ def run(defn, inputs, runs_dir, *, client=None, agent_fake=False, backoff_scale=
 def resolve_step(run_dir: Path, node_id: str) -> dict:
     path = Path(run_dir) / "run.json"
     rec = json.loads(path.read_text())
+    if not isinstance(rec, dict) or not isinstance(rec.get("steps"), dict):
+        raise ValueError(f"{path} is not a braid run.json")  # noqa: TRY004 - the CLI reports ValueError
     step = rec["steps"].get(node_id)
     if step is None or step["state"] != "needs_attention":
         raise ValueError(f"{node_id} is not needs_attention")
     step.update(state="resolved", output=None, finished=_now())
-    path.write_text(json.dumps(rec, indent=2))
+    rec["state"] = run_state(rec["steps"])
+    _write_atomic(path, json.dumps(rec, indent=2))
     return rec

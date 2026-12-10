@@ -1,7 +1,10 @@
 import json
 from pathlib import Path
 
-from braid.cli import format_run, main
+import pytest
+
+from braid import engine
+from braid.cli import _parse_inputs, format_run, main
 
 ROOT = Path(__file__).resolve().parent.parent
 FLOW = "examples/invoices/flow.json"
@@ -85,3 +88,85 @@ def test_resolve_success(tmp_path, capsys):
 def test_resolve_missing_run_dir(tmp_path, capsys):
     assert main(["resolve", str(tmp_path / "nope"), "c"]) == 2
     assert "nope" in capsys.readouterr().out
+
+
+def _flow(tmp_path, doc):
+    f = tmp_path / "f.json"
+    f.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+    return str(f)
+
+
+def test_duplicate_node_ids_are_rejected(tmp_path, capsys):
+    node = '{"kind": "tool", "tool": "echo", "args": {}}'
+    f = _flow(tmp_path, '{"nodes": {"a": ' + node + ', "a": ' + node + "}}")
+    assert main(["validate", f]) == 2
+    assert "duplicate key 'a'" in capsys.readouterr().out
+    assert main(["run", f, "--runs-dir", str(tmp_path / "r")]) == 2
+
+
+def test_nan_in_flow_file_is_rejected(tmp_path, capsys):
+    f = _flow(tmp_path, '{"nodes": {"a": {"kind": "tool", "tool": "echo", "args": {"x": NaN}}}}')
+    assert main(["validate", f]) == 2
+
+
+DECLARED = {"inputs": {"n": {"type": "integer"}, "s": {}, "u": {"type": ["string", "null"]}}}
+
+
+@pytest.mark.parametrize("pairs,msg", [
+    (["n=1.5", "s=x", "u=a"], "expected integer"),
+    (['n="text"', "s=x", "u=a"], "expected integer"),
+    (["n=NaN", "s=x", "u=a"], "not valid JSON"),
+    (["n=1", "s", "u=a"], "key=value"),
+    (["n=1", "s=a", "s=b", "u=a"], "given twice"),
+    (["n=1", "s=a"], "missing input: u"),
+])
+def test_input_validation(pairs, msg):
+    with pytest.raises(ValueError, match=msg):
+        _parse_inputs(DECLARED, pairs)
+
+
+def test_input_good_values():
+    got = _parse_inputs(DECLARED, ["n=3", "s={{raw}}", "u=hello"])
+    assert got == {"n": 3, "s": "{{raw}}", "u": "hello"}
+    assert _parse_inputs(DECLARED, ["n=3", "s=", "u=null"])["u"] is None
+
+
+def test_run_prints_warnings_to_stderr(tmp_path, capsys):
+    f = _flow(tmp_path, {"inputs": {"x": {}}, "nodes": {
+        "a": {"kind": "tool", "tool": "echo", "args": {}, "when": {"path": "inputs.x", "op": "==", "value": "y"}},
+        "b": {"kind": "tool", "tool": "echo", "args": {"v": "{{a.output.v}}"}}}})
+    assert main(["run", f, "--input", "x=n", "--runs-dir", str(tmp_path / "r")]) == 0
+    assert "may be skipped" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("content", ["[]", "{}", '{"steps": 5}', '{"steps": {"a": 1}}', "not json"])
+def test_show_garbage_run_json_exits_cleanly(tmp_path, capsys, content):
+    (tmp_path / "run.json").write_text(content)
+    assert main(["show", str(tmp_path)]) == 2
+    assert "Traceback" not in capsys.readouterr().out
+
+
+def test_unwritable_runs_dir_exits_2(tmp_path, capsys):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    f = _flow(tmp_path, {"nodes": {"a": {"kind": "tool", "tool": "echo", "args": {}}}})
+    assert main(["run", f, "--runs-dir", str(blocker / "sub")]) == 2
+    assert "error" in capsys.readouterr().out
+
+
+def test_ctrl_c_exits_130(tmp_path, monkeypatch, capsys):
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(engine, "run", interrupted)
+    f = _flow(tmp_path, {"nodes": {"a": {"kind": "tool", "tool": "echo", "args": {}}}})
+    assert main(["run", f]) == 130
+    assert "cancelled" in capsys.readouterr().err
+
+
+def test_resolve_updates_the_run_state(tmp_path, capsys):
+    f = _flow(tmp_path, {"nodes": {"c": {"kind": "code", "code": "raise SystemExit(1)"}}})
+    assert main(["run", f, "--runs-dir", str(tmp_path / "r")]) == 1
+    (run_dir,) = (tmp_path / "r").iterdir()
+    assert main(["resolve", str(run_dir), "c"]) == 0
+    assert json.loads((run_dir / "run.json").read_text())["state"] == "completed"
