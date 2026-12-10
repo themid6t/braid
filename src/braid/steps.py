@@ -1,9 +1,11 @@
 import json
+import os
 import subprocess
 import sys
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 STEP_OUTPUT_MAX_BYTES = 10 * 1024 * 1024
 AGENT_INPUT_MAX_BYTES = 200 * 1024
@@ -35,8 +37,21 @@ def _write_file(args, timeout):
     return {"path": p, "bytes": len(text.encode())}
 
 
+def _web_opener():
+    """An opener that speaks only http(s): no file://, ftp:// or data: URLs, also through redirects."""
+    opener = urllib.request.OpenerDirector()
+    for h in (urllib.request.ProxyHandler, urllib.request.UnknownHandler, urllib.request.HTTPHandler,
+              urllib.request.HTTPSHandler, urllib.request.HTTPDefaultErrorHandler,
+              urllib.request.HTTPRedirectHandler, urllib.request.HTTPErrorProcessor):
+        opener.add_handler(h())
+    return opener
+
+
 def _http_get(args, timeout):
-    with urllib.request.urlopen(args["url"], timeout=timeout) as r:
+    url = args["url"]
+    if not isinstance(url, str) or urlsplit(url).scheme not in ("http", "https"):
+        raise StepError("bad_url", "http_get only accepts http:// and https:// URLs")
+    with _web_opener().open(url, timeout=timeout) as r:
         body = r.read(STEP_OUTPUT_MAX_BYTES + 1)
         return {"status": r.status, "text": body.decode("utf-8", errors="replace")}
 
@@ -57,6 +72,14 @@ def _reject_constant(name):
     raise ValueError(name)
 
 
+CODE_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT")
+
+
+def _code_env() -> dict:
+    """What a code step may see of the host environment: no API keys or other secrets."""
+    return {k: os.environ[k] for k in CODE_ENV_KEYS if k in os.environ}
+
+
 def run_code(code: str, input_value, workdir: Path, timeout: float) -> Any:
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
@@ -68,6 +91,7 @@ def run_code(code: str, input_value, workdir: Path, timeout: float) -> Any:
             rc = subprocess.run(
                 [sys.executable, "step.py"], cwd=workdir, stdout=log,
                 stderr=subprocess.STDOUT, timeout=timeout, check=False, stdin=subprocess.DEVNULL,
+                env=_code_env(),
             ).returncode
     except subprocess.TimeoutExpired:
         raise StepError("timeout") from None

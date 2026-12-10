@@ -7,6 +7,7 @@ from pathlib import Path
 
 from braid import engine
 from braid.flow import format_issue, validate
+from braid.steps import check_schema
 
 
 def format_run(rec: dict) -> str:
@@ -21,26 +22,55 @@ def _issues(issues) -> str:
     return "\n".join(f"{i['level']} {format_issue(i)}" for i in issues)
 
 
+def _bad_constant(name):
+    raise ValueError(f"{name} is not valid JSON")
+
+
+def _duplicate_keys(pairs):
+    seen = set()
+    for k, _ in pairs:
+        if k in seen:
+            raise ValueError(f"duplicate key {k!r}")
+        seen.add(k)
+    return dict(pairs)
+
+
 def _parse_inputs(defn, pairs):
     declared = defn.get("inputs", {})
     given = {}
     for p in pairs:
-        k, _, v = p.partition("=")
+        k, eq, v = p.partition("=")
+        if not eq:
+            raise ValueError(f"--input expects key=value, got {p!r}")
         if k not in declared:
             raise ValueError(f"undeclared input: {k}")
+        if k in given:
+            raise ValueError(f"input {k} given twice")
         t = declared[k].get("type")
+        if t is None or t == "string":
+            given[k] = v
+            continue
         try:
-            given[k] = v if t in (None, "string") else json.loads(v)
-        except json.JSONDecodeError as e:
-            raise ValueError(f"input {k}: not valid JSON for type {t}: {e}") from e
+            value = json.loads(v, parse_constant=_bad_constant)
+        except ValueError as e:
+            if isinstance(t, list) and "string" in t:
+                value = v  # a union that allows text: take the raw text
+            else:
+                raise ValueError(f"input {k}: not valid JSON for type {t}: {e}") from e
+        if not check_schema(value, {"type": t}):
+            raise ValueError(f"input {k}: expected {t}, got {json.dumps(value)}")
+        given[k] = value
     missing = [k for k in declared if k not in given]
     if missing:
         raise ValueError(f"missing input: {', '.join(missing)}")
     return given
 
 
-def _load(path):
-    return json.loads(Path(path).read_text())
+def _load(path, strict=False):
+    text = Path(path).read_text()
+    if not strict:
+        return json.loads(text)
+    return json.loads(text, object_pairs_hook=_duplicate_keys, parse_constant=_bad_constant)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -60,7 +90,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd in ("validate", "run", "show"):
         try:
-            doc = _load(Path(a.run_dir) / "run.json" if a.cmd == "show" else a.flow)
+            doc = _load(Path(a.run_dir) / "run.json", strict=False) if a.cmd == "show" \
+                else _load(a.flow, strict=True)
         except (OSError, ValueError) as e:
             print(e)
             return 2
@@ -79,12 +110,26 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             print(e)
             return 2
-        run_dir, rec = engine.run(defn, inputs, a.runs_dir, agent_fake=a.agent_fake)
+        warnings = [i for i in issues if i["level"] == "warning"]
+        if warnings:
+            print(_issues(warnings), file=sys.stderr)
+        try:
+            run_dir, rec = engine.run(defn, inputs, a.runs_dir, agent_fake=a.agent_fake)
+        except KeyboardInterrupt:
+            print("interrupted: the run was recorded as cancelled", file=sys.stderr)
+            return 130
+        except OSError as e:
+            print(f"error: {e}")
+            return 2
         print(format_run(rec))
         print(f"dir {run_dir}")
         return int(rec["state"] != "completed")
     if a.cmd == "show":
-        print(format_run(doc))
+        try:
+            print(format_run(doc))
+        except (KeyError, TypeError, AttributeError):
+            print(f"error: {Path(a.run_dir) / 'run.json'} is not a braid run.json")
+            return 2
         return 0
     try:
         print(format_run(engine.resolve_step(Path(a.run_dir), a.node)))

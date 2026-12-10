@@ -19,7 +19,9 @@ uv run braid show RUN_DIR
 uv run braid resolve RUN_DIR NODE    # mark a needs_attention step resolved
 ```
 
-`run` exits 0 only if the run completed; 2 for bad inputs or an invalid flow.
+`run` exits 0 only if the run completed; 2 for bad inputs, an invalid flow or an unwritable runs dir; 130 after Ctrl-C (the run is recorded as `cancelled`). Validation warnings are printed to stderr.
+
+Safety notes: `http_get` only accepts `http://` and `https://` URLs. Code steps run with a minimal environment (`PATH`, `HOME`, `LANG`, ...), so API keys in your shell are not visible to them. `run.json` stores inputs and outputs as plain text, so don't pass secrets as `--input`.
 
 ## Example
 

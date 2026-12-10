@@ -1,3 +1,4 @@
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -86,3 +87,19 @@ def test_http_get_local_server():
         srv.shutdown()
         srv.server_close()
     assert out == {"status": 200, "text": "héllo"}
+
+
+@pytest.mark.parametrize("url", ["file:///etc/hostname", "ftp://example.com/x", "data:text/plain,hi", "/etc/hostname", 5])
+def test_http_get_refuses_non_http_urls(url):
+    with pytest.raises(StepError) as e:
+        run_tool("http_get", {"url": url})
+    assert e.value.error_class == "bad_url"
+
+
+def test_code_step_does_not_see_secrets(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-secret")
+    monkeypatch.setenv("MY_TOKEN", "tok")
+    code = "import json, os; json.dump(sorted(os.environ), open('output.json', 'w'))"
+    seen = run_code(code, {}, tmp_path / "w", 30)
+    assert "ANTHROPIC_API_KEY" not in seen and "MY_TOKEN" not in seen
+    assert ("PATH" in seen) == ("PATH" in os.environ)
