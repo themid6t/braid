@@ -1,6 +1,8 @@
 import json
+import os
 import threading
 import time
+import urllib.error
 from itertools import pairwise
 
 import pytest
@@ -115,7 +117,8 @@ def test_write_tool_failure_needs_attention(tmp_path, monkeypatch):
 
     rec = engine.resolve_step(run_dir, "w")
     assert rec["steps"]["w"]["state"] == "resolved" and rec["steps"]["w"]["output"] is None
-    assert rec["state"] == "needs_attention"
+    assert rec["state"] == "cancelled"  # nothing needs attention now, but c never ran
+    assert json.loads((run_dir / "run.json").read_text())["state"] == "cancelled"
     with pytest.raises(ValueError):
         engine.resolve_step(run_dir, "w")
     with pytest.raises(ValueError):
@@ -279,3 +282,96 @@ def test_tool_finishing_just_past_deadline_keeps_its_result(tmp_path, monkeypatc
     monkeypatch.setitem(steps.TOOLS, "slow", {"effect": "read", "required": [], "fn": lambda a, t: (time.sleep(0.3), {"v": 1})[1]})
     _, rec = go(flow({"a": {"kind": "tool", "tool": "slow", "args": {}}}), tmp_path)
     assert (rec["steps"]["a"]["state"], rec["steps"]["a"]["output"]) == ("done", {"v": 1})
+
+
+def test_resolve_last_blocker_completes_the_run(tmp_path):
+    defn = flow({"c": {"kind": "code", "code": "raise SystemExit(1)"}})
+    run_dir, rec = go(defn, tmp_path)
+    assert rec["state"] == "needs_attention"
+    assert engine.resolve_step(run_dir, "c")["state"] == "completed"
+    assert json.loads((run_dir / "run.json").read_text())["state"] == "completed"
+
+
+def test_resolve_rejects_a_file_that_is_not_a_run(tmp_path):
+    (tmp_path / "run.json").write_text("[]")
+    with pytest.raises(ValueError):
+        engine.resolve_step(tmp_path, "c")
+
+
+@pytest.mark.parametrize("exc", [
+    FileNotFoundError("gone"), PermissionError("no"), TypeError("bad arg"), ValueError("bad"),
+    urllib.error.HTTPError("u", 404, "nf", {}, None),
+])
+def test_permanent_errors_are_not_retried(tmp_path, monkeypatch, exc):
+    calls = []
+
+    def fn(args, timeout):
+        calls.append(1)
+        raise exc
+
+    monkeypatch.setitem(steps.TOOLS, "perm", {"effect": "read", "required": [], "fn": fn})
+    _, rec = go(flow({"a": {"kind": "tool", "tool": "perm", "args": {}}}), tmp_path)
+    a = rec["steps"]["a"]
+    assert (a["state"], a["attempts"], len(calls)) == ("failed", 1, 1)
+
+
+@pytest.mark.parametrize("exc", [
+    ConnectionResetError("reset"), TimeoutError("slow"), urllib.error.URLError("dns"),
+    urllib.error.HTTPError("u", 503, "x", {}, None), urllib.error.HTTPError("u", 429, "x", {}, None),
+])
+def test_transient_errors_are_retried(exc):
+    assert engine.transient(exc)
+
+
+def test_missing_file_step_fails_fast(tmp_path):
+    defn = flow({"r": {"kind": "tool", "tool": "read_file", "args": {"path": str(tmp_path / "nope")}}})
+    _, rec = go(defn, tmp_path / "runs")
+    assert (rec["steps"]["r"]["attempts"], rec["steps"]["r"]["error"]) == (1, "FileNotFoundError")
+
+
+def test_scheduler_crash_is_recorded_not_left_running(tmp_path, monkeypatch):
+    def boom(self):
+        raise RuntimeError("scheduler bug")
+
+    monkeypatch.setattr(engine._Run, "launch_ready", boom)
+    with pytest.raises(RuntimeError):
+        go(flow({"a": echo()}), tmp_path)
+    (run_dir,) = tmp_path.iterdir()
+    on_disk = json.loads((run_dir / "run.json").read_text())
+    assert on_disk["state"] == "failed" and "scheduler bug" in on_disk["error"]
+    assert on_disk["steps"]["a"]["state"] == "cancelled"
+
+
+def test_ctrl_c_marks_run_cancelled_and_running_step_interrupted(tmp_path, monkeypatch):
+    def fn(args, timeout):
+        raise KeyboardInterrupt  # delivered to the scheduler through the future
+
+    real_collect = engine._Run.collect
+
+    def collect(self, now):
+        if self.active:
+            raise KeyboardInterrupt
+        return real_collect(self, now)
+
+    monkeypatch.setattr(engine._Run, "collect", collect)
+    release = threading.Event()
+    monkeypatch.setitem(steps.TOOLS, "hang", {"effect": "read", "required": [], "fn": lambda a, t: release.wait(2)})
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            go(flow({"a": {"kind": "tool", "tool": "hang", "args": {}}, "b": echo(after=["a"])}), tmp_path)
+    finally:
+        release.set()
+    (run_dir,) = tmp_path.iterdir()
+    on_disk = json.loads((run_dir / "run.json").read_text())
+    assert on_disk["state"] == "cancelled"
+    assert on_disk["steps"]["a"]["error"] == "interrupted"
+    assert {s["state"] for s in on_disk["steps"].values()} == {"cancelled"}
+
+
+def test_run_json_is_written_atomically(tmp_path, monkeypatch):
+    seen = []
+    real = os.replace
+    monkeypatch.setattr(engine.os, "replace", lambda a, b: (seen.append((str(a), str(b))), real(a, b))[1])
+    run_dir, _ = go(flow({"a": echo()}), tmp_path)
+    assert seen and all(a.endswith(".tmp") and not b.endswith(".tmp") for a, b in seen)
+    assert not list(run_dir.glob("*.tmp"))

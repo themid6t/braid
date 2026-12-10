@@ -1,9 +1,16 @@
+import atexit
+import importlib.util
+import ipaddress
 import json
+import os
+import signal
+import socket
 import subprocess
 import sys
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 STEP_OUTPUT_MAX_BYTES = 10 * 1024 * 1024
 AGENT_INPUT_MAX_BYTES = 200 * 1024
@@ -12,6 +19,8 @@ AGENT_TIMEOUT = 120
 CODE_TIMEOUT_DEFAULT = 300
 CODE_TIMEOUT_MAX = 900
 DEFAULT_MODEL = "claude-haiku-5-5"
+DEFAULT_MAX_TOKENS = 4096
+MAX_TOKENS_LIMIT = 64000
 
 
 class StepError(Exception):
@@ -22,7 +31,7 @@ class StepError(Exception):
 
 def _read_file(args, timeout):
     p = args["path"]
-    return {"path": p, "text": Path(p).read_text()}
+    return {"path": p, "text": Path(p).read_text(encoding="utf-8")}
 
 
 def _write_file(args, timeout):
@@ -31,12 +40,55 @@ def _write_file(args, timeout):
         text = json.dumps(text)
     path = Path(p)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     return {"path": p, "bytes": len(text.encode())}
 
 
+BLOCK_PRIVATE_HOSTS = os.environ.get("BRAID_BLOCK_PRIVATE_HOSTS") == "1"
+
+
+def set_block_private_hosts(on: bool) -> None:
+    global BLOCK_PRIVATE_HOSTS
+    BLOCK_PRIVATE_HOSTS = on
+
+
+def _check_host(url: str) -> None:
+    """Best effort (a DNS answer can change between this check and the request): refuse hosts that
+    resolve to loopback, private, link-local or other non-public addresses."""
+    host = urlsplit(url).hostname
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, UnicodeError):
+        return  # unresolvable: the request itself will fail and be classified
+    for info in infos:
+        if not ipaddress.ip_address(info[4][0].split("%")[0]).is_global:
+            raise StepError("blocked_host", f"{host} is not a public address (block-private-hosts is on)")
+
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if BLOCK_PRIVATE_HOSTS:
+            _check_host(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _web_opener():
+    """An opener that speaks only http(s): no file://, ftp:// or data: URLs, also through redirects."""
+    opener = urllib.request.OpenerDirector()
+    for h in (urllib.request.ProxyHandler, urllib.request.UnknownHandler, urllib.request.HTTPHandler,
+              urllib.request.HTTPSHandler, urllib.request.HTTPDefaultErrorHandler,
+              _Redirects, urllib.request.HTTPErrorProcessor):
+        opener.add_handler(h())
+    return opener
+
+
 def _http_get(args, timeout):
-    with urllib.request.urlopen(args["url"], timeout=timeout) as r:
+    url = args["url"]
+    if not isinstance(url, str) or urlsplit(url).scheme not in ("http", "https"):
+        raise StepError("bad_url", "http_get only accepts http:// and https:// URLs")
+    if BLOCK_PRIVATE_HOSTS:
+        _check_host(url)
+    with _web_opener().open(url, timeout=timeout) as r:
         body = r.read(STEP_OUTPUT_MAX_BYTES + 1)
         return {"status": r.status, "text": body.decode("utf-8", errors="replace")}
 
@@ -57,20 +109,56 @@ def _reject_constant(name):
     raise ValueError(name)
 
 
+CODE_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT")
+
+
+def _code_env() -> dict:
+    """What a code step may see of the host environment: no API keys or other secrets."""
+    return {k: os.environ[k] for k in CODE_ENV_KEYS if k in os.environ}
+
+
+_LIVE: set = set()  # code-step processes that are running right now
+
+
+def kill_live_code() -> None:
+    """Kill every running code step (each in its own session, so a terminal Ctrl-C does not reach it)."""
+    for proc in list(_LIVE):
+        _kill_group(proc)
+
+
+atexit.register(kill_live_code)
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Kill the script and every process it started (its own session), then reap it."""
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:  # pragma: no cover - Windows has no process groups here
+            proc.kill()
+    except (ProcessLookupError, PermissionError):
+        pass
+    proc.wait()
+
+
 def run_code(code: str, input_value, workdir: Path, timeout: float) -> Any:
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    (workdir / "step.py").write_text(code)
-    (workdir / "input.json").write_text(json.dumps(input_value))
-    try:
-        with open(workdir / "log.txt", "w") as log:
-            # ponytail: grandchildren not killed; use a process group if scripts spawn
-            rc = subprocess.run(
-                [sys.executable, "step.py"], cwd=workdir, stdout=log,
-                stderr=subprocess.STDOUT, timeout=timeout, check=False, stdin=subprocess.DEVNULL,
-            ).returncode
-    except subprocess.TimeoutExpired:
-        raise StepError("timeout") from None
+    (workdir / "step.py").write_text(code, encoding="utf-8")
+    (workdir / "input.json").write_text(json.dumps(input_value), encoding="utf-8")
+    with open(workdir / "log.txt", "w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "step.py"], cwd=workdir, stdout=log, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, env=_code_env(), start_new_session=True,
+        )
+        _LIVE.add(proc)
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise StepError("timeout") from None
+        finally:
+            _kill_group(proc)  # also stops anything the script started and left running
+            _LIVE.discard(proc)
     if rc != 0:
         raise StepError("code_error", f"exit {rc}, see log.txt")
     out = workdir / "output.json"
@@ -79,7 +167,7 @@ def run_code(code: str, input_value, workdir: Path, timeout: float) -> Any:
     if out.stat().st_size > STEP_OUTPUT_MAX_BYTES:
         raise StepError("output_too_large")
     try:
-        return json.loads(out.read_text(), parse_constant=_reject_constant)
+        return json.loads(out.read_text(encoding="utf-8"), parse_constant=_reject_constant)
     except ValueError:  # JSONDecodeError and UnicodeDecodeError
         raise StepError("bad_output") from None
 
@@ -142,7 +230,7 @@ def _strict(schema):
     return schema
 
 
-def run_agent(prompt: str, data, schema: dict, model: str, client) -> Any:
+def run_agent(prompt: str, data, schema: dict, model: str, client, max_tokens: int = DEFAULT_MAX_TOKENS) -> Any:
     # escaping "<" keeps the JSON valid and stops data from closing the delimiter
     payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
     if len((prompt + payload).encode()) > AGENT_INPUT_MAX_BYTES:
@@ -154,13 +242,15 @@ def run_agent(prompt: str, data, schema: dict, model: str, client) -> Any:
     )
     response = client.messages.create(
         model=model,
-        max_tokens=4096,
+        max_tokens=max_tokens,
         messages=[{"role": "user", "content": content}],
         output_config={"format": {"type": "json_schema", "schema": _strict(schema)}},
         timeout=AGENT_TIMEOUT,
     )
     if response.stop_reason == "refusal":
         raise StepError("refusal")
+    if response.stop_reason == "max_tokens":
+        raise StepError("truncated", f"the reply hit max_tokens ({max_tokens}); raise max_tokens on this step")
     text = next((b.text for b in response.content if b.type == "text"), None)
     try:
         value = json.loads(text)
@@ -169,3 +259,12 @@ def run_agent(prompt: str, data, schema: dict, model: str, client) -> Any:
     if not check_schema(value, schema):
         raise StepError("schema_mismatch")
     return value
+
+
+def agent_preflight() -> str | None:
+    """Why a real (non-fake) agent step cannot run here, or None if it can."""
+    if importlib.util.find_spec("anthropic") is None:
+        return "the anthropic package is not installed (run: pip install anthropic), or use --agent-fake"
+    if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
+        return "agent steps need ANTHROPIC_API_KEY (or use --agent-fake to run offline)"
+    return None

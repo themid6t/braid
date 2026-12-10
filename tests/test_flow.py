@@ -113,3 +113,16 @@ def test_digest_stable():
 def test_superscript_index_is_missing_not_crash():
     with pytest.raises(StepError):
         lookup("a.output.²", {}, {"a": [1, 2, 3]})
+
+
+def test_plan_groups_steps_into_waves():
+    from braid.flow import plan
+
+    echo = {"kind": "tool", "tool": "echo", "args": {}}
+    defn = {"nodes": {
+        "a": echo, "b": echo,
+        "c": {**echo, "args": {"x": "{{a.output.x?}}"}},
+        "d": {**echo, "after": ["b", "c"]},
+    }}
+    assert plan(defn) == [["a", "b"], ["c"], ["d"]]
+    assert plan({"nodes": {}}) == []
