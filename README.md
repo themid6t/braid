@@ -17,7 +17,11 @@ uv run braid validate FLOW
 uv run braid run FLOW [--input key=value ...] [--runs-dir DIR] [--agent-fake]
 uv run braid show RUN_DIR
 uv run braid resolve RUN_DIR NODE    # mark a needs_attention step resolved
+uv run braid init [PATH]             # write a starter flow
+uv run braid list [--runs-dir DIR]   # list past runs
 ```
+
+`run` also takes `--input-file FILE.json` (inputs as a JSON object; `--input` wins), `--dry-run` (show the order of steps, run nothing), `--block-private-hosts` and `--json`. `validate`, `show` and `list` take `--json`. `braid --version` prints the version.
 
 `run` exits 0 only if the run completed; 2 for bad inputs, an invalid flow or an unwritable runs dir; 130 after Ctrl-C (the run is recorded as `cancelled`). Validation warnings are printed to stderr.
 

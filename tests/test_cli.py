@@ -235,3 +235,96 @@ def test_signal_stops_run_and_leaves_no_orphans(tmp_path, sig):
     else:
         os.kill(pid, 9)
         pytest.fail("child process outlived the run")
+
+
+def test_version(capsys):
+    with pytest.raises(SystemExit) as e:
+        main(["--version"])
+    assert e.value.code == 0 and capsys.readouterr().out.startswith("braid ")
+
+
+def test_init_writes_a_valid_runnable_flow(tmp_path, capsys):
+    target = tmp_path / "my.json"
+    assert main(["init", str(target)]) == 0
+    assert main(["validate", str(target)]) == 0
+    assert main(["run", str(target), "--input", "name=world", "--runs-dir", str(tmp_path / "r")]) == 0
+    (run_dir,) = (tmp_path / "r").iterdir()
+    out = json.loads((run_dir / "run.json").read_text())["steps"]["show"]["output"]
+    assert out == {"said": "hello world"}
+
+
+def test_init_never_overwrites_without_force(tmp_path, capsys):
+    target = tmp_path / "flow.json"
+    target.write_text("mine")
+    assert main(["init", str(target)]) == 2
+    assert target.read_text() == "mine" and "already exists" in capsys.readouterr().out
+    assert main(["init", str(target), "--force"]) == 0
+    assert target.read_text() != "mine"
+    assert main(["init", str(tmp_path / "no" / "such" / "dir" / "f.json")]) == 2
+
+
+def test_list_runs(tmp_path, capsys):
+    runs = tmp_path / "r"
+    assert main(["list", "--runs-dir", str(runs)]) == 0
+    assert "no runs" in capsys.readouterr().out
+    f = _flow(tmp_path, {"nodes": {"a": {"kind": "tool", "tool": "echo", "args": {}}}})
+    main(["run", f, "--runs-dir", str(runs)])
+    g = _flow(tmp_path, {"nodes": {"c": {"kind": "code", "code": "raise SystemExit(1)"}}})  # same path: runs f first
+    main(["run", g, "--runs-dir", str(runs)])
+    (runs / "junk").mkdir()
+    (runs / "broken").mkdir()
+    (runs / "broken" / "run.json").write_text("{nope")
+    capsys.readouterr()
+    assert main(["list", "--runs-dir", str(runs), "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert sorted(r["state"] for r in rows) == ["completed", "needs_attention", "unreadable"]
+    assert main(["list", "--runs-dir", str(runs)]) == 0
+    assert "completed" in capsys.readouterr().out
+
+
+def test_json_output_is_machine_readable(tmp_path, capsys):
+    f = _flow(tmp_path, {"nodes": {"a": {"kind": "tool", "tool": "echo", "args": {"v": 1}}}})
+    assert main(["validate", f, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert main(["run", f, "--json", "--runs-dir", str(tmp_path / "r")]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["run"]["state"] == "completed" and Path(out["dir"]).is_dir()
+    assert main(["show", out["dir"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["run_id"] == out["run"]["run_id"]
+    assert main(["run", str(tmp_path / "nope.json"), "--json"]) == 2
+    assert "error" in json.loads(capsys.readouterr().out)
+    assert main(["show", str(tmp_path / "nope"), "--json"]) == 2
+    assert "error" in json.loads(capsys.readouterr().out)
+
+
+def test_dry_run_shows_order_and_runs_nothing(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(ROOT)
+    runs = tmp_path / "r"
+    assert main(["run", FLOW, "--dry-run", "--runs-dir", str(runs)]) == 0  # no inputs needed
+    out = capsys.readouterr().out
+    assert "wave 1: fetch" in out and "nothing was executed" in out and "(agent" in out
+    assert not runs.exists()
+    assert main(["run", FLOW, "--dry-run", "--json", "--input", "since=x"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["waves"][0] == ["fetch"] and data["inputs"] == {"since": "x"}
+    assert main(["run", FLOW, "--dry-run", "--input", "bogus=1"]) == 2
+
+
+def test_dry_run_rejects_invalid_flow(tmp_path, capsys):
+    f = _flow(tmp_path, {"nodes": {"a": {"kind": "nope"}}})
+    assert main(["run", f, "--dry-run"]) == 2
+
+
+def test_input_file(tmp_path, capsys):
+    f = _flow(tmp_path, {"inputs": {"n": {"type": "integer"}, "s": {}},
+                         "nodes": {"a": {"kind": "tool", "tool": "echo", "args": {"n": "{{inputs.n}}", "s": "{{inputs.s}}"}}}})
+    inp = tmp_path / "in.json"
+    inp.write_text(json.dumps({"n": 5, "s": "from-file"}))
+    runs = str(tmp_path / "r")
+    assert main(["run", f, "--input-file", str(inp), "--input", "s=override", "--runs-dir", runs]) == 0
+    (run_dir,) = (tmp_path / "r").iterdir()
+    assert json.loads((run_dir / "run.json").read_text())["steps"]["a"]["output"] == {"n": 5, "s": "override"}
+    for bad in ('{"n": "x", "s": "a"}', '{"zzz": 1}', "[1]", "{not json", '{"n": 1, "n": 2, "s": "a"}'):
+        inp.write_text(bad)
+        assert main(["run", f, "--input-file", str(inp), "--runs-dir", runs]) == 2, bad
+    assert main(["run", f, "--input-file", str(tmp_path / "missing.json"), "--runs-dir", runs]) == 2

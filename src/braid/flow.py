@@ -288,3 +288,22 @@ def validate(defn: dict) -> list[dict]:
 
     _check_graph(nodes, add)
     return issues
+
+
+def plan(defn: dict) -> list[list[str]]:
+    """Valid flow -> waves of node ids: every node in a wave only waits on earlier waves."""
+    nodes = defn["nodes"]
+    parents = {}
+    for nid, n in nodes.items():
+        data, after = edges(n)
+        parents[nid] = (data | after) & nodes.keys()
+    level: dict[str, int] = {}
+
+    def lv(k):
+        if k not in level:
+            level[k] = 1 + max((lv(p) for p in parents[k]), default=0)
+        return level[k]
+
+    for k in nodes:
+        lv(k)
+    return [sorted(k for k, v in level.items() if v == n) for n in range(1, max(level.values(), default=0) + 1)]

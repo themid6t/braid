@@ -1,8 +1,10 @@
 import atexit
 import importlib.util
+import ipaddress
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import urllib.request
@@ -42,12 +44,40 @@ def _write_file(args, timeout):
     return {"path": p, "bytes": len(text.encode())}
 
 
+BLOCK_PRIVATE_HOSTS = os.environ.get("BRAID_BLOCK_PRIVATE_HOSTS") == "1"
+
+
+def set_block_private_hosts(on: bool) -> None:
+    global BLOCK_PRIVATE_HOSTS
+    BLOCK_PRIVATE_HOSTS = on
+
+
+def _check_host(url: str) -> None:
+    """Best effort (a DNS answer can change between this check and the request): refuse hosts that
+    resolve to loopback, private, link-local or other non-public addresses."""
+    host = urlsplit(url).hostname
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, UnicodeError):
+        return  # unresolvable: the request itself will fail and be classified
+    for info in infos:
+        if not ipaddress.ip_address(info[4][0].split("%")[0]).is_global:
+            raise StepError("blocked_host", f"{host} is not a public address (block-private-hosts is on)")
+
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if BLOCK_PRIVATE_HOSTS:
+            _check_host(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _web_opener():
     """An opener that speaks only http(s): no file://, ftp:// or data: URLs, also through redirects."""
     opener = urllib.request.OpenerDirector()
     for h in (urllib.request.ProxyHandler, urllib.request.UnknownHandler, urllib.request.HTTPHandler,
               urllib.request.HTTPSHandler, urllib.request.HTTPDefaultErrorHandler,
-              urllib.request.HTTPRedirectHandler, urllib.request.HTTPErrorProcessor):
+              _Redirects, urllib.request.HTTPErrorProcessor):
         opener.add_handler(h())
     return opener
 
@@ -56,6 +86,8 @@ def _http_get(args, timeout):
     url = args["url"]
     if not isinstance(url, str) or urlsplit(url).scheme not in ("http", "https"):
         raise StepError("bad_url", "http_get only accepts http:// and https:// URLs")
+    if BLOCK_PRIVATE_HOSTS:
+        _check_host(url)
     with _web_opener().open(url, timeout=timeout) as r:
         body = r.read(STEP_OUTPUT_MAX_BYTES + 1)
         return {"status": r.status, "text": body.decode("utf-8", errors="replace")}

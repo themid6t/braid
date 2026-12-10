@@ -31,7 +31,7 @@ MAX_CONCURRENCY = 4
 MAX_RUN_STEPS = 200
 STEP_OUTPUT_INLINE_BYTES = 64 * 1024
 BACKOFF = (5, 30)  # waits before attempts 2 and 3
-FINAL = {"template_missing", "output_too_large", "input_too_large", "refusal", "max_run_steps", "bad_url", "truncated"}
+FINAL = {"template_missing", "output_too_large", "input_too_large", "refusal", "max_run_steps", "bad_url", "blocked_host", "truncated"}
 # OSError subclasses that name a problem retrying cannot fix
 PERMANENT_OS = (FileNotFoundError, PermissionError, IsADirectoryError, NotADirectoryError, FileExistsError)
 SETTLED = {"done", "skipped", "resolved"}

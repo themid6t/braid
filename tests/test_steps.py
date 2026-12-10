@@ -135,3 +135,61 @@ def test_files_are_utf8(tmp_path):
     assert run_tool("read_file", {"path": str(p)})["text"] == "héllo ✓"
     out = run_code("import json; json.dump('✓', open('output.json', 'w', encoding='utf-8'))", {}, tmp_path / "w", 30)
     assert out == "✓"
+
+
+@pytest.fixture
+def private_hosts_blocked():
+    from braid import steps
+
+    steps.set_block_private_hosts(True)
+    yield
+    steps.set_block_private_hosts(False)
+
+
+def _serve():
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_loopback_allowed_by_default_and_blocked_when_asked(private_hosts_blocked):
+    from braid import steps
+
+    srv = _serve()
+    url = f"http://127.0.0.1:{srv.server_port}/"
+    try:
+        with pytest.raises(StepError) as e:
+            run_tool("http_get", {"url": url})
+        assert e.value.error_class == "blocked_host"
+        steps.set_block_private_hosts(False)
+        assert run_tool("http_get", {"url": url})["text"] == "ok"
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.parametrize("host", ["localhost", "10.0.0.5", "192.168.1.1", "169.254.169.254", "[::1]"])
+def test_private_addresses_are_blocked(private_hosts_blocked, host):
+    with pytest.raises(StepError) as e:
+        run_tool("http_get", {"url": f"http://{host}/"})
+    assert e.value.error_class == "blocked_host"
+
+
+def test_redirect_to_private_host_is_blocked(private_hosts_blocked):
+    import urllib.request
+
+    from braid.steps import _Redirects
+
+    req = urllib.request.Request("http://example.com/")
+    with pytest.raises(StepError) as e:
+        _Redirects().redirect_request(req, None, 302, "Found", {}, "http://169.254.169.254/latest")
+    assert e.value.error_class == "blocked_host"
