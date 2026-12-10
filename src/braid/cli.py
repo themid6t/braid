@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import signal
 import sys
 from pathlib import Path
 
@@ -118,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         warnings = [i for i in issues if i["level"] == "warning"]
         if warnings:
             print(_issues(warnings), file=sys.stderr)
+        signal.signal(signal.SIGTERM, signal.default_int_handler)  # a kill stops the run cleanly, like Ctrl-C
         try:
             run_dir, rec = engine.run(defn, inputs, a.runs_dir, agent_fake=a.agent_fake)
         except KeyboardInterrupt:

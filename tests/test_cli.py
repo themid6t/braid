@@ -1,4 +1,9 @@
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -193,3 +198,40 @@ def test_missing_anthropic_package_is_caught(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("braid.steps.importlib.util.find_spec", lambda name: None)
     assert main(["run", _agent_flow(tmp_path)]) == 2
     assert "not installed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_signal_stops_run_and_leaves_no_orphans(tmp_path, sig):
+    code = ("import subprocess, time\n"
+            "open('pid', 'w').write(str(subprocess.Popen(['sleep', '300']).pid))\n"
+            "time.sleep(300)\n")
+    f = _flow(tmp_path, {"nodes": {"c": {"kind": "code", "code": code}}})
+    runs = tmp_path / "r"
+    p = subprocess.Popen([sys.executable, "-m", "braid.cli", "run", f, "--runs-dir", str(runs)],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        for _ in range(100):
+            time.sleep(0.1)
+            pids = list(runs.glob("*/c-1/pid")) if runs.exists() else []
+            if pids and pids[0].read_text():
+                break
+        else:
+            pytest.fail("code step never started")
+        pid = int(pids[0].read_text())
+        p.send_signal(sig)
+        assert p.wait(timeout=15) == 130
+    finally:
+        p.kill()
+        p.wait()
+    (run_dir,) = runs.iterdir()
+    rec = json.loads((run_dir / "run.json").read_text())
+    assert rec["state"] == "cancelled" and rec["steps"]["c"]["error"] == "interrupted"
+    for _ in range(40):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("child process outlived the run")

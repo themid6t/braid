@@ -21,6 +21,7 @@ from braid.steps import (
     StepError,
     default_client,
     fake_value,
+    kill_live_code,
     run_agent,
     run_code,
     run_tool,
@@ -286,6 +287,7 @@ class _Run:
 
     def abort(self, exc: BaseException):
         """The scheduler itself stopped (Ctrl-C or a bug): record that instead of leaving 'running'."""
+        kill_live_code()
         for nid, s in self.steps.items():
             if s["state"] not in TERMINAL:
                 if s["state"] == "running":

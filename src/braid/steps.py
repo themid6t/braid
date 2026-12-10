@@ -1,3 +1,4 @@
+import atexit
 import importlib.util
 import json
 import os
@@ -84,6 +85,18 @@ def _code_env() -> dict:
     return {k: os.environ[k] for k in CODE_ENV_KEYS if k in os.environ}
 
 
+_LIVE: set = set()  # code-step processes that are running right now
+
+
+def kill_live_code() -> None:
+    """Kill every running code step (each in its own session, so a terminal Ctrl-C does not reach it)."""
+    for proc in list(_LIVE):
+        _kill_group(proc)
+
+
+atexit.register(kill_live_code)
+
+
 def _kill_group(proc: subprocess.Popen) -> None:
     """Kill the script and every process it started (its own session), then reap it."""
     try:
@@ -106,12 +119,14 @@ def run_code(code: str, input_value, workdir: Path, timeout: float) -> Any:
             [sys.executable, "step.py"], cwd=workdir, stdout=log, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, env=_code_env(), start_new_session=True,
         )
+        _LIVE.add(proc)
         try:
             rc = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             raise StepError("timeout") from None
         finally:
             _kill_group(proc)  # also stops anything the script started and left running
+            _LIVE.discard(proc)
     if rc != 0:
         raise StepError("code_error", f"exit {rc}, see log.txt")
     out = workdir / "output.json"
